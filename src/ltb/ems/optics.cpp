@@ -82,4 +82,37 @@ auto fresnel_conductor( float32 const cos_incident, float32 const n, float32 con
     return 0.5F * ( std::norm( r_s ) + std::norm( r_p ) );
 }
 
+auto airy_encircled_energy( float64 const x ) -> float64
+{
+    auto const j0 = std::cyl_bessel_j( 0.0, x );
+    auto const j1 = std::cyl_bessel_j( 1.0, x );
+    return 1.0 - ( j0 * j0 ) - ( j1 * j1 );
+}
+
+auto airy_radius_table( ) -> std::vector< float32 >
+{
+    constexpr auto entries = 401U;
+    constexpr auto max_x   = 1000.0;
+
+    auto table = std::vector< float32 >( entries );
+    for ( auto index = 0U; index < entries; ++index )
+    {
+        auto const energy
+            = static_cast< float64 >( airy_table_max_energy ) * index / ( entries - 1U );
+
+        // The encircled energy never decreases, so bisection finds where it first reaches
+        // `energy`.
+        auto low  = 0.0;
+        auto high = max_x;
+        for ( auto step = 0; step < 60; ++step )
+        {
+            auto const middle                                         = 0.5 * ( low + high );
+            ( airy_encircled_energy( middle ) < energy ? low : high ) = middle;
+        }
+        table[ index ] = static_cast< float32 >( high );
+    }
+    table.front( ) = 0.0F;
+    return table;
+}
+
 } // namespace ltb::ems

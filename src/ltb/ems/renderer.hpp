@@ -35,17 +35,17 @@ public:
     static constexpr auto display_format      = vk::Format::eR8G8B8A8Unorm;
     static constexpr auto image_layout        = vk::ImageLayout::eGeneral;
 
-    /// \brief Uploads `scene` with the color matching functions that turn its light into
-    ///        color, builds its acceleration structures on `queue` (with command buffers from
+    /// \brief Uploads `scene` with the sensor that turns its light into the displayed
+    ///        channels, builds its acceleration structures on `queue` (with command buffers from
     ///        `command_pool`) and creates images of `size` pixels. `gpu` must have been
     ///        created with `vlk::enable_ray_tracing`.
     static auto create(
-        vlk::objs::VulkanGpu const&   gpu,
-        vlk::CommandPool const&       command_pool,
-        vk::Queue                     queue,
-        Scene const&                  scene,
-        ColorMatchingFunctions const& cmfs,
-        glm::uvec2                    size
+        vlk::objs::VulkanGpu const& gpu,
+        vlk::CommandPool const&     command_pool,
+        vk::Queue                   queue,
+        Scene const&                scene,
+        Sensor const&               sensor,
+        glm::uvec2                  size
     ) -> utils::Result< Renderer >;
 
     /// \brief Replaces the images with ones of `size` pixels (if it is a different size),
@@ -58,7 +58,8 @@ public:
     ) -> utils::Result< void >;
 
     /// \brief Records adding one sample per pixel. Starts over if `settings` differ from the
-    ///        last trace's. Waits for earlier traces and reads of the display image first.
+    ///        last trace's in more than the exposure (`same_samples`). Waits for earlier traces and
+    ///        reads of the display image first.
     auto record_trace( vk::CommandBuffer const& commands, RenderSettings const& settings ) -> void;
 
     /// \brief Records a barrier that makes the display image visible to `dst_access` in
@@ -80,6 +81,24 @@ public:
         RenderSettings const&       settings,
         uint32                      sample_count
     ) -> utils::Result< std::vector< uint8 > >;
+
+    /// \brief Copies the accumulated average of each pixel's channels (for the shaded view,
+    ///        `Sensor` channels times its display scale) back to the host, top row first.
+    ///        Waits for the GPU to finish.
+    auto read_accumulation(
+        vlk::objs::VulkanGpu const& gpu,
+        vlk::CommandPool const&     command_pool,
+        vk::Queue                   queue
+    ) const -> utils::Result< std::vector< glm::vec3 > >;
+
+    /// \brief Copies each pixel's accumulated estimate of the average channels over all
+    ///        directions around the camera (the shaded view in microwave and radio, else
+    ///        zero; see `received_power_w`) back to the host, like `read_accumulation`.
+    auto read_surroundings(
+        vlk::objs::VulkanGpu const& gpu,
+        vlk::CommandPool const&     command_pool,
+        vk::Queue                   queue
+    ) const -> utils::Result< std::vector< glm::vec3 > >;
 
     /// \brief The samples per pixel accumulated so far (counting traces that are recorded
     ///        but may not have run yet).
@@ -109,7 +128,18 @@ private:
         glm::uvec2 size;
         Image      accumulation;
         Image      display;
+
+        /// \brief Like `accumulation`, for the average over all directions.
+        Image surroundings;
     };
+
+    /// \brief The averages accumulated in `image` (`accumulation` or `surroundings`).
+    auto read_averages(
+        vlk::objs::VulkanGpu const& gpu,
+        vlk::CommandPool const&     command_pool,
+        vk::Queue                   queue,
+        vk::Image                   image
+    ) const -> utils::Result< std::vector< glm::vec3 > >;
 
     Renderer( GpuScene scene, vlk::RayTracingPipeline pipeline, Targets targets );
 

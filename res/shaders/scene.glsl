@@ -26,14 +26,22 @@ struct MaterialRecord {
     uint  emission_spectrum;   // W m^-2 sr^-1 nm^-1.
     float roughness;           // GGX alpha.
     uint  flags;
+    float temperature_k;       // Thermal emission (0 for none).
+    float emitter_density_per_m2; // The probability per m^2 of sampling a point on it.
+    uint  padding1;
+    uint  padding2;
 };
 
 struct LightingRecord {
     vec4 direction_to_sun; // Normalized, and 1 in w if there is a sun.
     uint sun_spectrum;     // Index in the packed spectra (W m^-2 nm^-1).
     uint sky_spectrum;     // Index in the packed spectra (W m^-2 sr^-1 nm^-1).
-    uint emitter_count;    // How many emitting triangles there are to sample.
-    uint padding;
+    uint  emitter_count;   // How many emitting triangles there are to sample.
+    uint  padding;
+    float grid_first_nm;   // The band's first wavelength.
+    float grid_step;       // nm, or log2 of the ratio for logarithmic grids.
+    uint  grid_flags;      // `logarithmic_grid_flag`, `cie_xyz_flag` (spectra.glsl).
+    float display_scale;   // Multiplies the sensor channels.
 };
 
 // An emitting triangle in world space (`ltb::ems::EmitterRecord`), counterclockwise seen

@@ -85,8 +85,14 @@ protected:
     auto create_renderer( Scene const& scene, glm::uvec2 const size = image_size )
         -> utils::Result< Renderer >
     {
-        return Renderer::
-            create( gpu( ), command_pool( ), queue( ), scene, spectra_->cie_1931, size );
+        return Renderer::create(
+            gpu( ),
+            command_pool( ),
+            queue( ),
+            scene,
+            visible_sensor( spectra_->cie_1931 ),
+            size
+        );
     }
 
     auto render( Renderer& renderer, RenderSettings const& settings, uint32 const samples )

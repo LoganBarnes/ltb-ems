@@ -5,6 +5,7 @@
 
 // project
 #include "ltb/ems/lighting.hpp"
+#include "ltb/ems/scene_description.hpp"
 
 // external
 #include <gtest/gtest.h>
@@ -78,6 +79,13 @@ struct SurfaceOf
     }
 };
 
+/// \brief A scene file's visible-light scene, and its cameras.
+struct LoadedScene
+{
+    Scene                    scene = { };
+    std::vector< NamedView > views = { };
+};
+
 class GltfSceneTest : public ::testing::Test
 {
 protected:
@@ -91,12 +99,32 @@ protected:
         library_ = std::move( *library );
     }
 
-    /// \brief Loads `small_gltf( material_extras )` from a file.
-    auto load_small( std::string_view const material_extras ) const -> utils::Result< LoadedScene >
+    /// \brief The scene in `file`, in visible light.
+    static auto load_visible( std::filesystem::path const& file ) -> utils::Result< LoadedScene >
+    {
+        LTB_CHECK( auto description, load_gltf_scene( file ) );
+        LTB_CHECK(
+            auto scene,
+            band_scene( description, band( BandId::Visible ), spectra_, library_ )
+        );
+        return LoadedScene{ .scene = std::move( scene ), .views = std::move( description.views ) };
+    }
+
+    /// \brief Loads `small_gltf( material_extras )` from a file, in visible light.
+    static auto load_small( std::string_view const material_extras ) -> utils::Result< LoadedScene >
     {
         auto const file = std::filesystem::path{ ::testing::TempDir( ) } / "ems_small_scene.gltf";
         std::ofstream{ file } << small_gltf( material_extras );
-        return load_gltf_scene( file, spectra_, library_ );
+        return load_visible( file );
+    }
+
+    /// \brief The description in `small_gltf( material_extras )`.
+    static auto describe_small( std::string_view const material_extras )
+        -> utils::Result< SceneDescription >
+    {
+        auto const file = std::filesystem::path{ ::testing::TempDir( ) } / "ems_small_scene.gltf";
+        std::ofstream{ file } << small_gltf( material_extras );
+        return load_gltf_scene( file );
     }
 
     static StandardSpectra             spectra_;
@@ -184,6 +212,25 @@ TEST_F( GltfSceneTest, EmittersHaveTheirLuminance )
     EXPECT_FLOAT_EQ( evaluate( material.albedo, 550.0F ), 0.0F );
 }
 
+TEST_F( GltfSceneTest, ReadsTemperaturesSourcesAndMeshes )
+{
+    auto const description = describe_small(
+        R"({ "ems_material": "steel", "ems_temperature_k": 330, "ems_emitter_spectrum": "magnetron",
+             "ems_power_w": 800, "ems_frequency_mhz": 2450, "ems_bandwidth_mhz": 10,
+             "ems_mesh_opening_m": 0.002, "ems_mesh_open_fraction": 0.7, "ems_mesh_thickness_m": 0.001 })"
+    );
+    ASSERT_TRUE( description ) << description.error( ).debug_error_message( );
+    auto const& material = description->materials.front( );
+    EXPECT_EQ( material.library_id, "steel" );
+    EXPECT_FLOAT_EQ( material.temperature_k, 330.0F );
+    ASSERT_TRUE( material.emitter );
+    EXPECT_EQ( material.emitter->spectrum, "magnetron" );
+    EXPECT_FLOAT_EQ( material.emitter->power_w, 800.0F );
+    EXPECT_FLOAT_EQ( material.emitter->frequency_mhz, 2450.0F );
+    ASSERT_TRUE( material.mesh );
+    EXPECT_FLOAT_EQ( material.mesh->opening_m, 0.002F );
+}
+
 TEST_F( GltfSceneTest, BadMaterialsAreErrors )
 {
     EXPECT_FALSE( load_small( "{ }" ) );
@@ -196,14 +243,22 @@ TEST_F( GltfSceneTest, BadMaterialsAreErrors )
 
 TEST_F( GltfSceneTest, FirstSceneLoads )
 {
-    auto const loaded = load_gltf_scene( first_scene_path( ), spectra_, library_ );
+    auto const loaded = load_visible( first_scene_path( ) );
     ASSERT_TRUE( loaded ) << loaded.error( ).debug_error_message( );
 
     auto const names = loaded->views | std::views::transform( &NamedView::name )
                      | std::ranges::to< std::vector >( );
     EXPECT_EQ(
         names,
-        ( std::vector< std::string >{ "Break room", "Hospital room", "Window view", "Counter" } )
+        ( std::vector< std::string >{
+            "Break room",
+            "Hospital room",
+            "Window view",
+            "Counter",
+            "Detector view",
+            "Through the wall",
+            "Microwave"
+        } )
     );
     EXPECT_TRUE( loaded->scene.lighting.sun );
     EXPECT_GT( loaded->scene.instances.size( ), 100U );
@@ -212,6 +267,19 @@ TEST_F( GltfSceneTest, FirstSceneLoads )
     EXPECT_EQ( surface_of( "window glass" ), Surface::Dielectric );
     EXPECT_EQ( surface_of( "brushed aluminum" ), Surface::Conductor );
     EXPECT_EQ( surface_of( "drywall" ), Surface::Diffuse );
+
+    // The sources outside visible light.
+    auto const description = load_gltf_scene( first_scene_path( ) );
+    ASSERT_TRUE( description ) << description.error( ).debug_error_message( );
+    auto const spectrum_of = []( std::vector< MaterialDescription > const& materials,
+                                 std::string_view const                    name ) -> std::string {
+        auto const found = std::ranges::find( materials, name, &MaterialDescription::name );
+        return ( found != materials.end( ) ) && found->emitter ? found->emitter->spectrum
+                                                               : std::string{ };
+    };
+    EXPECT_EQ( spectrum_of( description->materials, "x-ray window" ), "xray_tube" );
+    EXPECT_EQ( spectrum_of( description->materials, "magnetron antenna" ), "magnetron" );
+    EXPECT_EQ( spectrum_of( description->materials, "fm antenna" ), "fm" );
 }
 
 } // namespace

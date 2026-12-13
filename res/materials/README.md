@@ -253,10 +253,10 @@ Density 930 kg/m^3. Composition: NIST Table 2, 'Polyethylene' (H 0.1437, C 0.856
 | ultraviolet | interpolated [0], model [2] | measured [r1] |
 | visible | interpolated [0] | measured [r1] |
 | near infrared | interpolated [0], measured [3] | measured [r1] |
-| mid infrared | measured [3] | - |
-| thermal infrared | interpolated [0], measured [3] | - |
-| far infrared | interpolated [0], measured [4] | - |
-| microwave | model [5] | - |
+| mid infrared | measured [3] | model [r2] |
+| thermal infrared | interpolated [0], measured [3] | model [r2] |
+| far infrared | interpolated [0], measured [4] | model [r2] |
+| microwave | model [5] | model [r2] |
 | radio | model [5] | - |
 
 0. No data: interpolated in log wavelength between the neighboring sources
@@ -266,6 +266,7 @@ Density 930 kg/m^3. Composition: NIST Table 2, 'Polyethylene' (H 0.1437, C 0.856
 4. (measured) D. R. Smith and E. V. Loewenstein. Optical constants of far infrared materials. 3: plastics. Appl. Opt. 14, 1335-1341 (1975) (refractiveindex.info, organic/(C2H4)n - polyethylene/nk/Smith.yml)
 5. (model) Constant permittivity 2.3 and loss tangent 0.0002 (approximate values for polyethylene, A. R. von Hippel, Dielectric Materials and Applications (1954))
 r1. (measured) R. F. Kokaly et al., USGS Spectral Library Version 7, U.S. Geological Survey Data Series 1035 (2017), doi:10.3133/ds1035 (public domain): Plastic_HDPE_GDS384_Wht_Opaq_ASDFRa_AREF
+r2. (model) Assumed graybody, emissivity 0.9: typical of nonmetallic building materials in the thermal infrared (0.85-0.95); no measured spectrum yet (the ECOSTRESS library has some, behind a download form)
 
 ## Cotton fabric (`cotton`)
 
@@ -343,9 +344,9 @@ Density 1920 kg/m^3. Composition: NIST Table 2, 'Bone, Cortical (ICRU-44)' (H 0.
 | Band | n, k | Reflectance |
 |---|---|---|
 | X-ray | model [1], model [2] | - |
-| ultraviolet | interpolated [0], model [2] | - |
+| ultraviolet | interpolated [0], model [2] | - (inside the body, never seen in the optical bands) |
 | visible | interpolated [0] | - (inside the body, never seen in the optical bands) |
-| near infrared | interpolated [0] | - |
+| near infrared | interpolated [0] | - (inside the body, never seen in the optical bands) |
 | mid infrared | interpolated [0] | - |
 | thermal infrared | interpolated [0] | - (inside the body, so it doesn't emit to the outside) |
 | far infrared | interpolated [0] | - |

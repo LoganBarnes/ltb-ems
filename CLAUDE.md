@@ -3,12 +3,14 @@
 A physically based spectral path tracer (C++23, Vulkan ray tracing) that shows how a scene looks
 through different bands of the electromagnetic spectrum. Goals are in `VISION.md`; the phased
 plan, decisions and data sources are in `PLAN.md`. Coding priorities and rules are in
-`CODE_GOALS.md`; follow them. Phases 0-4 are done: a visible-light spectral path tracer
-(hero wavelengths, CIE XYZ) with Lambertian, conductor and dielectric surfaces (GGX
-roughness, Beer-Lambert absorption, Sellmeier dispersion) and emitters, under ASTM G173
-daylight; a material library with n + ik from X-rays to radio; and the first scene (hospital
-room, break room, window), authored in Blender and loaded from glTF. Phase 5 (the visor
-bands) is next; PLAN.md lists each phase's known limitations.
+`CODE_GOALS.md`; follow them. Phases 0-5 are done: a spectral path tracer (hero
+wavelengths) with Lambertian, conductor and dielectric surfaces (GGX roughness,
+Beer-Lambert absorption, Sellmeier dispersion), emitters and thermal emission; a material
+library with n + ik from X-rays to radio; the first scene (hospital room, break room,
+window), authored in Blender and loaded from glTF; and the visor bands (X-ray, near UV,
+visible, near IR, thermal IR, microwave, FM radio) with false color, sources, diffraction
+blur, signal readout and an overlay. Phase 6 ("Later") is open-ended; PLAN.md lists each
+phase's known limitations.
 
 ## Build
 
@@ -54,13 +56,20 @@ ctest --test-dir cmake-build-default -C Debug
 
 - `ems-check` options: `--width`, `--height`, `--samples`, `--view shaded|normals|depth`, `--ev`,
   `--scene test|first|<glb>` (default `test`, the built-in test scene), `--camera <name>` (a
-  scene file's camera: "Break room", "Hospital room", "Window view", "Counter"), `--yaw`,
-  `--pitch` (degrees) and `--distance` (meters) for the orbit camera of the test scene,
-  `--screenshot <png>`. `--ev` defaults to the scene camera's exposure. Open the PNG to look
+  scene file's camera: "Break room", "Hospital room", "Window view", "Counter", "Detector
+  view", "Through the wall", "Microwave"), `--band xray|uv|visible|nir|thermal|microwave|radio`
+  (scene files only; default visible), `--aperture` (sensor width in meters, default 0.3; 0
+  for no diffraction), `--yaw`, `--pitch` (degrees) and `--distance` (meters) for the orbit
+  camera of the test scene, `--screenshot <png>`. `--ev` defaults to the scene camera's
+  exposure in visible light; other bands choose a display range from the image (black level
+  and exposure) and print the received power in microwave and radio. Open the PNG to look
   at the result. The test scene is clean at a few hundred samples; the first scene's rooms
-  want ~1000.
-- `ems`: shows the first scene. The panel picks the camera (and its exposure), the view and
-  the sample cap; drag with the left mouse button to look around, scroll to zoom.
+  want ~1000. In X-rays most views are rightly black (no scatter): ems-check warns instead
+  of failing there.
+- `ems`: shows the first scene. The panel picks the camera (and its exposure), the band
+  (rebuilds the renderer), the sensor width, overlay mode (the band over visible or thermal,
+  with a source marker), the view, automatic exposure and the sample cap; drag with the
+  left mouse button to look around, scroll to zoom.
 - Debug builds load the validation layer. `ValidationErrorSink` collects error-level
   `Validation Layer: ...` messages: `ems-check` fails on any, and the GPU tests fail the test
   that logged them. Debug-level validation messages are informational.
@@ -74,22 +83,34 @@ ctest --test-dir cmake-build-default -C Debug
     and records the shaders read).
   - `gpu_scene.*` the packed scene in one buffer, a bottom-level acceleration structure per mesh
     and the top-level one. Each instance's custom index is its index in the scene.
-  - `renderer.*` the ray tracing pipeline, the accumulation (`rgba32f`) and display (`rgba8`)
-    images, and the sample count. Both apps use it so they render the same thing.
-  - `camera.*` orbit camera, `RenderSettings` (any change restarts accumulation) and
-    `TraceConstants` (the ray generation push constants).
-  - `spectrum.*` tabulated spectra, `visible_grid` (380-780 nm every nm), sampling, integration.
+  - `renderer.*` the ray tracing pipeline, the accumulation and surroundings (`rgba32f`;
+    the latter the average over all directions in microwave and radio, for the received
+    power) and display (`rgba8`) images, and the sample count. Both apps use it so they render the same thing.
+  - `camera.*` orbit camera, `RenderSettings` (any change but the exposure and black level
+    restarts accumulation, `same_samples`) and `TraceConstants` (the ray generation push
+    constants).
+  - `spectrum.*` tabulated spectra, `SpectralGrid` (linear or logarithmic), `visible_grid`
+    (380-780 nm every nm), sampling, integration.
+  - `band.*` the bands (`BandId`, `band_grid`: 401 wavelengths each) and `Sensor` (CIE XYZ
+    for visible light, else three false-color sub-bands).
+  - `scene_description.*` the scene as the file describes it, for every band
+    (`SceneDescription`, materials with temperatures, emitters and metal meshes), and
+    `band_scene`, which builds the renderer's `Scene` for one band.
+  - `band_material.*` a library material as the renderer's `Material` in a band.
+  - `sources.*` X-ray tube and narrow line spectra.
+  - `readout.*` automatic exposure and display range, source finding (centroid), received
+    power.
   - `spectral_data.*` CSV spectra parsing and `load_standard_spectra` (including metal n, k).
-  - `optics.*` Sellmeier glasses and CPU Fresnel equations (the shaders' `optics.glsl`
-    mirrors them; the GPU tests use them for expected values).
-  - `lighting.*` daylight from ASTM G173 (sun + isotropic sky), uniform skies, luminance.
+  - `optics.*` Sellmeier glasses, CPU Fresnel equations (the shaders' `optics.glsl`
+    mirrors them; the GPU tests use them for expected values) and the Airy pattern table.
+  - `lighting.*` daylight from ASTM G173 (sun + isotropic sky), `band_daylight` for every
+    band, Planck's law, uniform skies, luminance.
   - `test_scene.*` placeholder scene: 200 m floor, ColorChecker-colored boxes, polished
     aluminum, rough gold, green glass and an SF11 prism.
   - `material_data.*` the material library (`res/materials`): n + ik and reflectance tables
     with per-sample provenance (`DataKind`), log-wavelength interpolation.
-  - `visible_material.*` a library material as the renderer's visible-light `Material`.
-  - `gltf_scene.*` loads glTF scenes (cgltf): materials from `extras`, Y up to Z up, the sun
-    from a directional light, cameras.
+  - `gltf_scene.*` loads glTF scenes (cgltf) into a `SceneDescription`: materials from
+    `extras`, Y up to Z up, the sun from a directional light, cameras.
   - `validation_errors.*` spdlog sink that collects validation errors.
   - `gpu_commands.*` one-shot command submission and host-mapped buffers.
   - `image_io.*` PNG writing (stb).
@@ -113,15 +134,19 @@ ctest --test-dir cmake-build-default -C Debug
 - `res/scenes/` the scenes, `first_scene.blend` and `.glb`, built by
   `tools/scene/build_scene.py` (`uv run python build_scene.py` in that directory; Blender as
   the `bpy` module, which needs Python 3.11). It documents the custom properties the loader
-  reads (`ems_material`, `ems_roughness`, `ems_emitter_spectrum`, `ems_luminance_cd_m2`, and
+  reads (`ems_material`, `ems_roughness`, `ems_temperature_k`, `ems_emitter_spectrum` with
+  `ems_luminance_cd_m2` or `ems_power_w`, `ems_tube_kv`, `ems_frequency_mhz`,
+  `ems_bandwidth_mhz`, the `ems_mesh_*` perforated metal properties, and
   `ems_exposure_ev100` on cameras). After editing the .blend in Blender, `--export-only`
   re-exports it; running without it rebuilds the .blend from the script.
 
 ## Things that are easy to get wrong
 
-- Structs shared with GLSL must match byte for byte: `TraceConstants` (`camera.hpp`) with the
-  push constant block in `scene.rgen`; `InstanceRecord` and `MaterialRecord` (`scene.hpp`) with
-  `scene.glsl`. Descriptor binding numbers are in `renderer.cpp` (`Binding`) and the shaders.
+- Structs shared with GLSL must match byte for byte: `TraceConstants` (`camera.hpp`, 96 B)
+  with the push constant block in `scene.rgen`; `InstanceRecord`, `MaterialRecord` (48 B)
+  and `LightingRecord` (48 B, which also carries the band's grid and display scale) in
+  `scene.hpp` with `scene.glsl`; `DisplayConstants` (`app.cpp`) with `display.frag`.
+  Descriptor binding numbers are in `renderer.cpp` (`Binding`) and the shaders.
 - The renderer's images stay in `VK_IMAGE_LAYOUT_GENERAL` for their whole life. Anything that
   reads the display image must go through `Renderer::record_trace_finished` first;
   `record_trace` waits on earlier traces and on fragment-shader and transfer reads.
@@ -129,10 +154,14 @@ ctest --test-dir cmake-build-default -C Debug
 - `sample_index == 0` in the shader overwrites the accumulation image instead of adding to it,
   and its sample goes through pixel centers (so one-sample images are deterministic).
 - Units: spectral radiance W m^-2 sr^-1 nm^-1, irradiance W m^-2 nm^-1, accumulated XYZ in
-  cd m^-2 (683 lm/W). `exposure_ev100` maps luminance to display values (ISO 12232 saturation).
-  There is no white balance: sRGB's D65 white is used as is, so sunlight looks slightly warm.
-- Every packed scene starts with the spectra in `PackedSpectrum` order (x-bar, y-bar, z-bar,
-  sky, sun), each `visible_grid.count` floats; `spectra.glsl` hard-codes the grid and order.
+  cd m^-2 (683 lm/W) for visible light, the other bands' channels in W m^-2 sr^-1.
+  `exposure_ev100` maps them to display values (ISO 12232 saturation), after subtracting
+  `black_level`. There is no white balance: sRGB's D65 white is used as is, so sunlight
+  looks slightly warm. Wavelengths are always nm, even for radio (3e9 nm).
+- Every packed scene starts with the spectra in `PackedSpectrum` order (the sensor's three
+  channels, sky, sun, the wavelength sampling CDF, the Airy radius table), each
+  `band_sample_count` (401) floats on the band's grid; `spectra.glsl` reads the grid from
+  the lighting record and hard-codes the count and order.
 - Meshes must wind triangles counterclockwise seen from outside: the hit shader uses it to
   tell a ray entering a surface from one leaving (refraction, absorption, emission).
 - After a ray refracts through a dispersive material only the hero wavelength goes on (its
@@ -141,7 +170,11 @@ ctest --test-dir cmake-build-default -C Debug
   perfectly specular since the camera; everywhere else they are sampled directly
   (`direct_light` in `scene.rgen`: the sun, plus one point on an emitting triangle from
   `PackedScene::emitters`). So caustics are missing. Shadow rays pass through dielectrics
-  (Fresnel transmission and absorption, no bending).
+  (Fresnel transmission and absorption, no bending; both surfaces use the outside angle's
+  outside-to-inside transmission, which is right for flat slabs). With a wide diffraction
+  pattern (microwave, radio) emitters are also sampled from the camera and weighted by
+  the pattern, combined with diffracted camera rays that hit them straight on by the
+  balance heuristic (`MaterialRecord::emitter_density_per_m2` gives those hits' density).
 - glTF is Y up and the renderer Z up: the loader maps (x, y, z) to (x, -z, y), which keeps
   the winding. In `build_scene.py` set a camera's `sensor_fit` before its `angle`, or the
   exported field of view is wrong.
@@ -149,8 +182,15 @@ ctest --test-dir cmake-build-default -C Debug
   with `DataKind::Interpolated` values; for diffuse materials in the optical bands use the
   measured reflectance, not n + ik. The required-wavelength lists in
   `generate_materials.py` (`BANDS`) and `material_data_tests.cpp` must match.
-- Each path carries four hero wavelengths. Color noise from wavelength sampling needs ~1000
-  samples to fall below 1% per channel (the furnace test uses 1024).
+- Each path carries four hero wavelengths, importance sampled from the packed CDF table
+  (part even, part sensor, part light spectra); the channel estimates divide by each
+  wavelength's density. Color noise from wavelength sampling needs ~1000 samples to fall
+  below 1% per channel (the furnace test uses 1024), more for false color.
+- In X-rays n = 1 - 1e-7: `band_material` makes such index-matched dielectrics smooth (GGX
+  transmission is singular as the index ratio goes to 1), and `pack_scene` only flags
+  dielectrics as dispersive when n changes by more than 1e-4.
+- Thermal emission is added at every surface hit (`temperature_k`, 0 for none); the
+  Kirchhoff GPU test (everything at 300 K looks the same) checks each surface type.
 - All rays are traced from the ray generation shader (recursion depth 1), so hit shaders must
   not call `traceRayEXT`.
 - The swapchain is UNORM: the ray generation shader writes sRGB-encoded values, and the display

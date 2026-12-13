@@ -8,6 +8,7 @@
 #include "ltb/utils/types.hpp"
 
 // standard
+#include <cmath>
 #include <string_view>
 #include <vector>
 
@@ -25,6 +26,11 @@ struct Spectrum
     std::vector< float32 > values         = { };
 };
 
+/// \brief `spectrum`, but zero outside its table instead of keeping its end values: for
+///        spectra only known (and only nonzero) over a range, such as a lamp's emission.
+[[nodiscard( "Const computation" )]]
+auto zero_outside( Spectrum spectrum ) -> Spectrum;
+
 /// \brief The same value at every wavelength.
 [[nodiscard( "Const computation" )]]
 auto constant_spectrum( float32 value ) -> Spectrum;
@@ -41,25 +47,42 @@ auto validate_spectrum( Spectrum const& spectrum, std::string_view name ) -> uti
 [[nodiscard( "Const computation" )]]
 auto evaluate( Spectrum const& spectrum, float32 wavelength_nm ) -> float32;
 
-/// \brief Evenly spaced wavelengths.
+/// \brief Evenly spaced wavelengths: linearly (every `step_nm`) or, when `log2_step` is
+///        positive, logarithmically (each `2^log2_step` times the one before).
 struct SpectralGrid
 {
-    float32 first_nm = 0.0F;
-    float32 step_nm  = 1.0F;
-    uint32  count    = 0U;
+    float32 first_nm  = 0.0F;
+    float32 step_nm   = 1.0F;
+    uint32  count     = 0U;
+    float32 log2_step = 0.0F;
 
     [[nodiscard( "Const computation" )]]
-    constexpr auto wavelength_nm( uint32 const index ) const -> float32
+    auto logarithmic( ) const -> bool
     {
-        return first_nm + ( step_nm * static_cast< float32 >( index ) );
+        return log2_step > 0.0F;
     }
 
     [[nodiscard( "Const computation" )]]
-    constexpr auto last_nm( ) const -> float32
+    auto wavelength_nm( uint32 const index ) const -> float32
+    {
+        return logarithmic( ) ? first_nm * std::exp2( log2_step * static_cast< float32 >( index ) )
+                              : first_nm + ( step_nm * static_cast< float32 >( index ) );
+    }
+
+    [[nodiscard( "Const computation" )]]
+    auto last_nm( ) const -> float32
     {
         return wavelength_nm( count - 1U );
     }
 };
+
+/// \brief `count` wavelengths from `first_nm` to `last_nm`, linearly spaced.
+[[nodiscard( "Const computation" )]]
+auto linear_grid( float32 first_nm, float32 last_nm, uint32 count ) -> SpectralGrid;
+
+/// \brief `count` wavelengths from `first_nm` to `last_nm`, logarithmically spaced.
+[[nodiscard( "Const computation" )]]
+auto log_grid( float32 first_nm, float32 last_nm, uint32 count ) -> SpectralGrid;
 
 /// \brief The wavelengths the renderer samples visible light at: 380 nm to 780 nm every
 ///        nanometer. Must match `spectra.glsl`.

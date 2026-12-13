@@ -107,5 +107,41 @@ TEST_F( LightingTest, DaylightSkyGivesTheDiffuseIrradianceOfG173 )
     );
 }
 
+TEST_F( LightingTest, PlanckRadianceAtRoomTemperature )
+{
+    // B(10 um, 293.15 K) = 8.864 W m^-2 sr^-1 um^-1 (2hc^2 / lambda^5 / (e^x - 1) with the
+    // 2019 SI constants, computed independently).
+    EXPECT_NEAR( planck_radiance_w_m2_sr_nm( 10000.0, 293.15 ), 8.864e-3, 0.001e-3 );
+    // Wien's displacement law: the peak is at 2.898e6 nm K / T.
+    auto const peak = 2.897771955e6 / 5772.0;
+    EXPECT_GT(
+        planck_radiance_w_m2_sr_nm( peak, 5772.0 ),
+        planck_radiance_w_m2_sr_nm( peak * 0.95, 5772.0 )
+    );
+    EXPECT_GT(
+        planck_radiance_w_m2_sr_nm( peak, 5772.0 ),
+        planck_radiance_w_m2_sr_nm( peak * 1.05, 5772.0 )
+    );
+    // Rayleigh-Jeans at long wavelengths: 2 c k T / lambda^4.
+    auto const lambda_m = 3.0;
+    auto const rayleigh
+        = 2.0 * 299792458.0 * 1.380649e-23 * 300.0 / std::pow( lambda_m, 4.0 ) * 1e-9;
+    EXPECT_NEAR( planck_radiance_w_m2_sr_nm( lambda_m * 1e9, 300.0 ), rayleigh, rayleigh * 1e-3 );
+    EXPECT_EQ( planck_radiance_w_m2_sr_nm( 0.01, 300.0 ), 0.0 );
+}
+
+TEST_F( LightingTest, BandDaylightOnlyHasWhatReachesTheGround )
+{
+    auto const up      = glm::vec3{ 0.0F, 0.0F, 1.0F };
+    auto const thermal = band_daylight( spectra_, band( BandId::ThermalInfrared ), up );
+    ASSERT_TRUE( thermal.sun );
+    EXPECT_GT( evaluate( thermal.sun->irradiance_w_m2_nm, 10000.0F ), 0.0F );
+    EXPECT_GT( evaluate( thermal.sky_radiance_w_m2_sr_nm, 10000.0F ), 0.0F );
+
+    auto const xray = band_daylight( spectra_, band( BandId::XRay ), up );
+    ASSERT_TRUE( xray.sun );
+    EXPECT_EQ( evaluate( xray.sun->irradiance_w_m2_nm, 0.02F ), 0.0F );
+}
+
 } // namespace
 } // namespace ltb::ems

@@ -5,6 +5,8 @@
 
 // project
 #include "ltb/ems/gltf_scene.hpp"
+#include "ltb/ems/material_data.hpp"
+#include "ltb/ems/readout.hpp"
 #include "ltb/ems/renderer.hpp"
 #include "ltb/exec/update_loop.hpp"
 #include "ltb/gui/imgui_glfw_vulkan_setup.hpp"
@@ -20,6 +22,14 @@ namespace ltb::ems
 class EmsApp
 {
 public:
+    /// \brief What the scene is made of, for every band.
+    struct SceneSources
+    {
+        StandardSpectra             spectra;
+        std::vector< MaterialData > library;
+        SceneDescription            description;
+    };
+
     /// \brief `window` has to stay where it is for as long as the app exists.
     static auto create( window::GlfwWindow const& window ) -> utils::Result< EmsApp >;
 
@@ -40,11 +50,31 @@ private:
         Renderer                          renderer,
         vk::UniqueSampler                 sampler,
         vlk::objs::VulkanGraphicsPipeline display,
-        std::vector< NamedView >          cameras
+        SceneSources                      sources
     );
 
-    /// \brief Looks through the scene's camera `index`, at its exposure.
+    /// \brief Looks through the scene's camera `index`, at its exposure in visible light.
     auto use_camera( size_t index ) -> void;
+
+    /// \brief Renders the scene in `band` from now on.
+    auto use_band( BandId band ) -> utils::Result< void >;
+
+    /// \brief Every so often, reads the image back to choose the exposure, measure the
+    ///        received power and find the source.
+    auto update_readouts( ) -> utils::Result< void >;
+
+    /// \brief Moves the exposure and black level a step towards `display_target_`.
+    auto ease_display( ) -> void;
+
+    /// \brief Makes (or drops) the base image's renderer, as the overlay needs it.
+    auto update_base( ) -> utils::Result< void >;
+
+    /// \brief How the base image is traced and shown.
+    [[nodiscard( "Const getter" )]]
+    auto base_settings( ) const -> RenderSettings;
+
+    /// \brief The overlay's controls, and the source marker.
+    auto configure_overlay_gui( ) -> void;
 
     /// \brief Points every frame's display descriptor set at the renderer's image.
     auto use_rendered_image( ) -> void;
@@ -67,14 +97,50 @@ private:
     vk::UniqueSampler                 sampler_;
     vlk::objs::VulkanGraphicsPipeline display_;
 
-    /// \brief The scene's cameras, and the view from the one in use as the mouse moved it.
-    std::vector< NamedView > cameras_      = { };
-    size_t                   camera_index_ = 0UZ;
-    CameraView               view_         = { };
-    ViewMode                 view_mode_    = ViewMode::Shaded;
+    SceneSources sources_;
+    BandId       band_ = BandId::Visible;
+
+    /// \brief The scene's camera in use, and the view from it as the mouse moved it.
+    size_t     camera_index_ = 0UZ;
+    CameraView view_         = { };
+    ViewMode   view_mode_    = ViewMode::Shaded;
 
     /// \brief The camera's exposure value at ISO 100.
     float32 exposure_ev100_ = RenderSettings{ }.exposure_ev100;
+
+    /// \brief Whether the exposure follows the image (`auto_exposure_ev100`).
+    bool auto_exposure_ = false;
+
+    /// \brief Subtracted before the exposure while `auto_exposure_` is on (see
+    ///        `auto_display_range`).
+    glm::vec3 black_level_ = { 0.0F, 0.0F, 0.0F };
+
+    /// \brief The sensor's width, m.
+    float32 aperture_m_ = default_aperture_m;
+
+    /// \brief The last `received_power_w`, for microwave and radio.
+    std::optional< float32 > received_power_w_ = std::nullopt;
+
+    /// \brief Frames since the image was last read back.
+    uint32 frames_since_readout_ = 0U;
+
+    /// \brief The display range the last readout chose while `auto_exposure_` is on. The
+    ///        exposure and black level move towards it a little every frame (`ease_display`),
+    ///        so a noisy image doesn't jump at every readout.
+    std::optional< DisplayRange > display_target_ = std::nullopt;
+
+    /// \brief The renderer's sample count at the last readout: fewer now means the
+    ///        accumulation started over, and the display jumps straight to the new range.
+    uint32 readout_sample_count_ = 0U;
+
+    /// \brief Overlay mode: the band's image over a grey base image (visible or thermal)
+    ///        rendered by `base_`, with a marker on the source (`find_source`).
+    bool                       overlay_         = false;
+    BandId                     base_band_       = BandId::Visible;
+    float32                    overlay_opacity_ = 0.8F;
+    std::optional< Renderer >  base_            = std::nullopt;
+    DisplayRange               base_range_      = { };
+    std::optional< glm::vec2 > source_pixel_    = std::nullopt;
 
     /// \brief Tracing stops once this many samples per pixel are accumulated.
     int32 max_samples_ = 1024;

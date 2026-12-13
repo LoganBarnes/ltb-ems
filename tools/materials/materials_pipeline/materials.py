@@ -231,7 +231,9 @@ def scene_materials(colorchecker_light_skin):
                     2.3, 2e-4, 1e-3, 100.0, "approximate values for polyethylene, A. R. von Hippel, Dielectric Materials and Applications (1954)"
                 ),
             ],
-            reflectance=[usgs_reflectance("Plastic_HDPE_GDS384_Wht_Opaq_ASDFRa_AREF")],
+            # Opaque white plastic: the measured film n, k stops at 12 um, so the thermal band
+            # uses a graybody like the other nonmetals.
+            reflectance=[usgs_reflectance("Plastic_HDPE_GDS384_Wht_Opaq_ASDFRa_AREF"), _graybody(0.9, NONMETAL_GRAYBODY)],
         )
     )
     cellulose, cellulose_formula = _formula({6: 6, 1: 10, 8: 5}, "cellulose, C6H10O5")
@@ -285,7 +287,9 @@ def scene_materials(colorchecker_light_skin):
             composition_note=note,
             optical=[gabriel("Bone cortical")],
             unknown_bands={
+                "ultraviolet": "inside the body, never seen in the optical bands",
                 "visible": "inside the body, never seen in the optical bands",
+                "near infrared": "inside the body, never seen in the optical bands",
                 "thermal infrared": "inside the body, so it doesn't emit to the outside",
             },
         )

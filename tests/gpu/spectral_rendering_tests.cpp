@@ -18,6 +18,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 // standard
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <numbers>
@@ -68,6 +69,13 @@ auto exposure_for( float32 const luminance_cd_m2, float32 const display_value ) 
     return std::log2( luminance_cd_m2 / ( 1.2F * display_value ) );
 }
 
+/// \brief Which of the renderer's accumulated averages to read.
+enum class Accumulated : uint8
+{
+    Image,
+    Surroundings,
+};
+
 class SpectralRenderingTest : public RayTracingGpuTest
 {
 protected:
@@ -95,8 +103,14 @@ protected:
         uint32 const          samples
     ) -> std::vector< uint8 >
     {
-        auto renderer = Renderer::
-            create( gpu( ), command_pool( ), queue( ), scene, spectra_->cie_1931, size );
+        auto renderer = Renderer::create(
+            gpu( ),
+            command_pool( ),
+            queue( ),
+            scene,
+            visible_sensor( spectra_->cie_1931 ),
+            size
+        );
         EXPECT_TRUE( renderer.has_value( ) ) << renderer.error( ).error_message( );
         if ( !renderer )
         {
@@ -109,9 +123,58 @@ protected:
         return pixels.value_or( std::vector< uint8 >{ } );
     }
 
+    /// \brief The accumulated sensor channels (before exposure) of `samples` samples: the
+    ///        image's, or the averages over all directions (`Renderer::read_surroundings`).
+    auto render_channels(
+        Scene const&          scene,
+        Sensor const&         sensor,
+        RenderSettings const& settings,
+        glm::uvec2 const      size,
+        uint32 const          samples,
+        Accumulated const     accumulated = Accumulated::Image
+    ) -> std::vector< glm::vec3 >
+    {
+        auto renderer = Renderer::create( gpu( ), command_pool( ), queue( ), scene, sensor, size );
+        EXPECT_TRUE( renderer.has_value( ) ) << renderer.error( ).error_message( );
+        if ( !renderer )
+        {
+            return { };
+        }
+        auto pixels
+            = renderer
+                  ->render_and_read_pixels( gpu( ), command_pool( ), queue( ), settings, samples );
+        EXPECT_TRUE( pixels.has_value( ) ) << pixels.error( ).error_message( );
+        auto channels = ( accumulated == Accumulated::Image )
+                          ? renderer->read_accumulation( gpu( ), command_pool( ), queue( ) )
+                          : renderer->read_surroundings( gpu( ), command_pool( ), queue( ) );
+        EXPECT_TRUE( channels.has_value( ) ) << channels.error( ).error_message( );
+        return channels.value_or( std::vector< glm::vec3 >{ } );
+    }
+
 private:
     std::optional< StandardSpectra > spectra_ = std::nullopt;
 };
+
+/// \brief The average of `channels` over the square of pixels `radius` around `center`.
+auto average_channels(
+    std::vector< glm::vec3 > const& channels,
+    glm::uvec2 const                size,
+    glm::ivec2 const                center,
+    int32 const                     radius
+) -> glm::vec3
+{
+    auto sum   = glm::vec3{ 0.0F };
+    auto count = 0.0F;
+    for ( auto y = center.y - radius; y <= center.y + radius; ++y )
+    {
+        for ( auto x = center.x - radius; x <= center.x + radius; ++x )
+        {
+            sum += channels[ ( static_cast< size_t >( y ) * size.x ) + static_cast< size_t >( x ) ];
+            count += 1.0F;
+        }
+    }
+    return sum / count;
+}
 
 /// \brief A unit box of `material` in a uniform sky, at the origin.
 auto furnace_scene( Material material, Lighting lighting ) -> Scene
@@ -635,46 +698,218 @@ TEST_F( SpectralRenderingTest, EmittersLightDiffuseSurfaces )
 
 TEST_F( SpectralRenderingTest, SunlightPassesThroughGlass )
 {
-    // A clear pane between the overhead sun and a dark floor: the floor gets the sun's
-    // irradiance times the pane's transmittance at normal incidence, (1 - R)^2 with
-    // R = ((n - 1) / (n + 1))^2 (multiple reflections inside the pane are left out). The
-    // floor is dark so light bouncing between it and the pane hardly adds anything.
+    // A clear pane between the sun and a dark floor: the floor gets the sun's irradiance
+    // (times the cosine of its angle) times the pane's transmittance, (1 - R)^2 with R the
+    // Fresnel reflectance at the sun's angle, and the absorption along the (unbent) shadow
+    // ray. Multiple reflections inside the pane are left out. The floor is dark so light
+    // bouncing between it and the pane hardly adds anything. At 60 degrees the light inside
+    // the pane is past glass's critical angle for the outside angle (42 degrees): it still
+    // comes out, at the inside angle it refracted to.
     constexpr auto size       = glm::uvec2{ 32U, 32U };
     constexpr auto albedo     = 0.1F;
     constexpr auto n          = 1.5F;
     constexpr auto absorption = 2.0F; // Per meter, through 0.1 m.
+    constexpr auto thickness  = 0.1F;
     auto const&    cmfs       = spectra( ).cie_1931;
+    auto const     sun        = constant_spectrum( 1.0F );
 
-    auto const sun = constant_spectrum( 1.0F );
-    auto const scene = Scene{
-        .meshes    = { unit_box_mesh( ) },
-        .materials = {
-            Material{ .name = "floor", .albedo = constant_spectrum( albedo ) },
-            Material{
-                .name             = "pane",
-                .surface          = Surface::Dielectric,
-                .ior_n            = constant_spectrum( n ),
-                .absorption_per_m = constant_spectrum( absorption ),
+    for ( auto const degrees : { 0.0F, 60.0F } )
+    {
+        auto const angle = glm::radians( degrees );
+        auto const scene = Scene{
+            .meshes    = { unit_box_mesh( ) },
+            .materials = {
+                Material{ .name = "floor", .albedo = constant_spectrum( albedo ) },
+                Material{
+                    .name             = "pane",
+                    .surface          = Surface::Dielectric,
+                    .ior_n            = constant_spectrum( n ),
+                    .absorption_per_m = constant_spectrum( absorption ),
+                },
             },
+            .instances = {
+                box_instance( 0U, { -10.0F, -10.0F, -1.0F }, { 10.0F, 10.0F, 0.0F } ),
+                // Wide enough towards the sun to cover the floor in view.
+                box_instance( 1U, { -2.0F, -2.0F, 1.5F }, { 6.0F, 2.0F, 1.5F + thickness } ),
+            },
+            .lighting = {
+                .sun = Sun{
+                    .direction_to_sun   = { std::sin( angle ), 0.0F, std::cos( angle ) },
+                    .irradiance_w_m2_nm = sun,
+                },
+                .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ),
+            },
+        };
+        auto const cosine      = std::cos( angle );
+        auto const reflectance = fresnel_dielectric( cosine, 1.0F, n );
+        auto const transmittance
+            = std::pow( 1.0F - reflectance, 2.0F ) * std::exp( -absorption * thickness / cosine );
+        auto const expected_luminance = albedo / glm::pi< float32 >( ) * cosine * transmittance
+                                      * luminance_cd_m2( sun, cmfs );
+
+        auto const pixels = render( scene, floor_settings( expected_luminance ), size, 256U );
+        ASSERT_FALSE( pixels.empty( ) );
+        EXPECT_NEAR( floor_luma( pixels, size ), 0.5F, 0.015F ) << degrees << " degrees";
+    }
+}
+
+TEST_F( SpectralRenderingTest, EverythingAtOneTemperatureLooksTheSame )
+{
+    // Kirchhoff's law: inside an enclosure at one temperature, every surface glows exactly
+    // as much as it fails to reflect, so all of them show blackbody radiance, whatever they
+    // are made of. Here the sky is the enclosure.
+    constexpr auto size        = glm::uvec2{ 32U, 32U };
+    constexpr auto temperature = 300.0F;
+    auto const&    thermal     = band( BandId::ThermalInfrared );
+    auto const     sensor      = band_sensor( thermal, spectra( ).cie_1931 );
+    auto const     blackbody   = blackbody_spectrum( sensor.grid, temperature );
+    auto const     sky         = Lighting{ .sky_radiance_w_m2_sr_nm = blackbody };
+    auto const     expected    = glm::vec3(
+        integrate_product( blackbody, sensor.channels[ 0 ], sensor.grid ),
+        integrate_product( blackbody, sensor.channels[ 1 ], sensor.grid ),
+        integrate_product( blackbody, sensor.channels[ 2 ], sensor.grid )
+    );
+    auto const settings = furnace_settings( 100.0F, 0.5F );
+
+    auto const materials = std::vector< Material >{
+        { .name = "grey", .albedo = constant_spectrum( 0.4F ), .temperature_k = temperature },
+        {
+            .name          = "metal",
+            .surface       = Surface::Conductor,
+            .ior_n         = constant_spectrum( 3.0F ),
+            .ior_k         = constant_spectrum( 2.0F ),
+            .temperature_k = temperature,
         },
-        .instances = {
-            box_instance( 0U, { -10.0F, -10.0F, -1.0F }, { 10.0F, 10.0F, 0.0F } ),
-            box_instance( 1U, { -2.0F, -2.0F, 1.5F }, { 2.0F, 2.0F, 1.6F } ),
+        {
+            .name          = "rough metal",
+            .surface       = Surface::Conductor,
+            .ior_n         = constant_spectrum( 3.0F ),
+            .ior_k         = constant_spectrum( 2.0F ),
+            .roughness     = 0.5F,
+            .temperature_k = temperature,
         },
-        .lighting = {
-            .sun                     = Sun{ .direction_to_sun = { 0.0F, 0.0F, 1.0F }, .irradiance_w_m2_nm = sun },
-            .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ),
+        {
+            .name             = "tinted glass",
+            .surface          = Surface::Dielectric,
+            .ior_n            = constant_spectrum( 1.5F ),
+            .absorption_per_m = constant_spectrum( 1.0F ),
+            .temperature_k    = temperature,
         },
     };
-    auto const reflectance = std::pow( ( n - 1.0F ) / ( n + 1.0F ), 2.0F );
-    auto const transmittance
-        = std::pow( 1.0F - reflectance, 2.0F ) * std::exp( -absorption * 0.1F );
-    auto const expected_luminance
-        = albedo / glm::pi< float32 >( ) * transmittance * luminance_cd_m2( sun, cmfs );
+    for ( auto const& material : materials )
+    {
+        auto const channels
+            = render_channels( furnace_scene( material, sky ), sensor, settings, size, 1024U );
+        ASSERT_FALSE( channels.empty( ) );
+        auto const box = average_channels( channels, size, glm::ivec2( size / 2U ), 2 );
+        for ( auto channel = 0; channel < 3; ++channel )
+        {
+            EXPECT_NEAR( box[ channel ] / expected[ channel ], 1.0F, 0.02F )
+                << material.name << " channel " << channel;
+        }
+    }
 
-    auto const pixels = render( scene, floor_settings( expected_luminance ), size, 256U );
-    ASSERT_FALSE( pixels.empty( ) );
-    EXPECT_NEAR( floor_luma( pixels, size ), 0.5F, 0.015F );
+    // A cold box shows only what it reflects: darker.
+    auto cold          = materials.front( );
+    cold.temperature_k = 0.0F;
+    auto const channels
+        = render_channels( furnace_scene( cold, sky ), sensor, settings, size, 256U );
+    ASSERT_FALSE( channels.empty( ) );
+    EXPECT_NEAR(
+        average_channels( channels, size, glm::ivec2( size / 2U ), 2 ).y / expected.y,
+        0.4F,
+        0.02F
+    );
+}
+
+TEST_F( SpectralRenderingTest, DiffractionBlursLongWavelengths )
+{
+    // A small bright box in a dark sky: with a 0.3 m sensor the box is sharp in thermal
+    // infrared (10 um / 0.3 m = 33 urad), and spread over the whole image at 3 m (radio).
+    constexpr auto size    = glm::uvec2{ 32U, 32U };
+    auto const     emitter = Material{
+            .name                = "glow",
+            .albedo              = constant_spectrum( 0.0F ),
+            .emission_w_m2_sr_nm = constant_spectrum( 1.0F ),
+    };
+    auto settings       = furnace_settings( 100.0F, 0.5F );
+    settings.aperture_m = 0.3F;
+    auto const scene    = furnace_scene( emitter, Lighting{ } );
+
+    // How bright the corner is next to the center, in each band.
+    auto       corner_to_center = std::array< float32, 2 >{ };
+    auto const ids              = std::array{ BandId::ThermalInfrared, BandId::Radio };
+    for ( auto index = 0UZ; index < ids.size( ); ++index )
+    {
+        auto const sensor   = band_sensor( band( ids[ index ] ), spectra( ).cie_1931 );
+        auto const channels = render_channels( scene, sensor, settings, size, 1024U );
+        ASSERT_FALSE( channels.empty( ) );
+        auto const center = average_channels( channels, size, glm::ivec2( size / 2U ), 1 );
+        auto const corner = average_channels( channels, size, { 2, 2 }, 1 );
+        corner_to_center[ index ]
+            = ( corner.x + corner.y + corner.z ) / ( center.x + center.y + center.z );
+    }
+    EXPECT_LT( corner_to_center[ 0 ], 1e-3F );
+    // Cut off at 90 degrees, a pattern much wider than the hemisphere is a cosine lobe: the
+    // corner (25 degrees off axis) sees cos(25) = 0.9 of what the center does.
+    EXPECT_NEAR( corner_to_center[ 1 ], 0.9F, 0.12F );
+}
+
+TEST_F( SpectralRenderingTest, RadioHearsWhatIsBehindIt )
+{
+    // A glowing square face behind the camera, in a black sky: the average radiance over all
+    // directions is its radiance times its solid angle over 4 pi, whatever the camera looks
+    // at. A square of side 2a seen face-on from distance d subtends 4 asin(a^2 / (a^2 + d^2)).
+    constexpr auto size      = glm::uvec2{ 16U, 16U };
+    constexpr auto half_side = 0.25;
+    constexpr auto distance  = 4.0;
+    auto const     emitter   = Material{
+              .name                = "glow",
+              .albedo              = constant_spectrum( 0.0F ),
+              .emission_w_m2_sr_nm = constant_spectrum( 1.0F ),
+    };
+    auto const scene = Scene{
+        .meshes    = { unit_box_mesh( ) },
+        .materials = { emitter },
+        .instances = { box_instance(
+            0U,
+            { -half_side, -distance - 0.5, -half_side },
+            { half_side, -distance, half_side }
+        ) },
+        .lighting  = { .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ) },
+    };
+    auto const settings = RenderSettings{
+        .view       = { .eye = { 0.0F, 0.0F, 0.0F }, .look_at = { 0.0F, 1.0F, 0.0F } },
+        .aperture_m = 0.3F,
+    };
+    auto const sensor = band_sensor( band( BandId::Radio ), spectra( ).cie_1931 );
+    auto const surroundings
+        = render_channels( scene, sensor, settings, size, 256U, Accumulated::Surroundings );
+    ASSERT_FALSE( surroundings.empty( ) );
+
+    auto average = glm::dvec3{ 0.0 };
+    for ( auto const& pixel : surroundings )
+    {
+        average += glm::dvec3( pixel );
+    }
+    average /= static_cast< float64 >( surroundings.size( ) );
+
+    auto const solid_angle
+        = 4.0
+        * std::asin(
+              half_side * half_side / ( ( half_side * half_side ) + ( distance * distance ) )
+        );
+    auto const fraction = solid_angle / ( 4.0 * glm::pi< float64 >( ) );
+    for ( auto channel = 0; channel < 3; ++channel )
+    {
+        auto const expected = fraction * static_cast< float64 >( sensor.display_scale )
+                            * static_cast< float64 >( integrate_product(
+                                constant_spectrum( 1.0F ),
+                                sensor.channels[ static_cast< size_t >( channel ) ],
+                                sensor.grid
+                            ) );
+        EXPECT_NEAR( average[ channel ], expected, 0.03 * expected ) << "channel " << channel;
+    }
 }
 
 } // namespace

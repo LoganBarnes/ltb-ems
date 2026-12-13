@@ -90,8 +90,23 @@ struct RenderSettings
     ///        1.2 * 2^EV100 cd m^-2 or more shows as white.
     float32 exposure_ev100 = 15.0F;
 
+    /// \brief The width of the sensor, m, which blurs the image by diffraction (an Airy
+    ///        pattern 1.22 lambda / D to its first dark ring). 0 for a perfect pinhole.
+    float32 aperture_m = 0.0F;
+
+    /// \brief Subtracted from each channel before the exposure, so the darkest part of the
+    ///        scene shows as black: thermal cameras show their scene's range this way, as
+    ///        everything at room temperature glows almost equally. 0 for visible light.
+    glm::vec3 black_level = { 0.0F, 0.0F, 0.0F };
+
     auto operator==( RenderSettings const& ) const -> bool = default;
 };
+
+/// \brief Whether samples traced with `a` and `b` can be accumulated together: everything
+///        but the exposure and black level, which only change how the average is shown, is
+///        the same.
+[[nodiscard( "Const computation" )]]
+auto same_samples( RenderSettings const& a, RenderSettings const& b ) -> bool;
 
 /// \brief The push constants of `scene.rgen`, which must match it byte for byte.
 struct TraceConstants
@@ -112,10 +127,14 @@ struct TraceConstants
     /// \brief Multiplies luminance (cd m^-2) to give display values (1 is white).
     float32 exposure_scale = 1.0F;
 
-    uint32 padding = 0U;
+    /// \brief `RenderSettings::aperture_m`.
+    float32 aperture_m = 0.0F;
+
+    /// \brief `RenderSettings::black_level` (w unused).
+    glm::vec4 black_level = { };
 };
 
-static_assert( sizeof( TraceConstants ) == 80U, "Must match the push constants in scene.rgen" );
+static_assert( sizeof( TraceConstants ) == 96U, "Must match the push constants in scene.rgen" );
 
 /// \brief The display value of 1 cd m^-2 at `exposure_ev100` (the saturation-based exposure
 ///        of ISO 12232: white is 1.2 * 2^EV100 cd m^-2).

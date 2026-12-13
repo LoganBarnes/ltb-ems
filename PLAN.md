@@ -174,9 +174,10 @@ Raw downloads are cached, not committed, unless the license allows it.
   its library material (`ems_material`) and GGX roughness in custom properties, which glTF
   exports as `extras`; lamps are emitters with a CIE spectrum and a luminance, the sun is a
   directional light, and the cameras carry a suggested exposure. `gltf_scene.*` loads it
-  with cgltf (Y up becomes Z up), and `visible_material.*` turns each library material into
-  what the renderer draws in visible light: measured reflectance for diffuse materials, n + k
-  for metals (conductors) and clear materials (dielectrics, absorbing 4πk/λ per meter). The
+  with cgltf (Y up becomes Z up), and `visible_material.*` (now `band_material.*`) turns
+  each library material into what the renderer draws in visible light: measured
+  reflectance for diffuse materials, n + k for metals (conductors) and clear materials
+  (dielectrics, absorbing 4πk/λ per meter). The
   path tracer now samples emitting triangles directly (by area times luminance) and lets
   shadow rays through dielectrics with their Fresnel transmission and absorption, so the sun
   comes through the window and the fluorescent panels light the rooms. GPU tests check a
@@ -196,7 +197,7 @@ Raw downloads are cached, not committed, unless the license allows it.
   - Indirectly lit corners are still grainy at 1000 samples per pixel; a denoiser or
     better sampling (multiple importance sampling of the BSDF and lights) would help.
 
-### 5. Visor bands
+### 5. Visor bands (done)
 - Band selector in the GUI and on the command line, sensor response curves, false color.
 - Sources per band: X-ray tube, thermal emission from everything at its temperature,
   magnetron leak, FM tower, sun (where it emits in that band).
@@ -206,6 +207,70 @@ Raw downloads are cached, not committed, unless the license allows it.
   from centroid localization.
 - **Done when:** glass is opaque in thermal IR, walls are translucent in X-ray and radio,
   the microwave leak is visible, and each band's look is explained by the material data.
+- Result: seven bands (`band.*`): X-ray (15-80 keV), near UV (350-400 nm, where the USGS
+  reflectances start), visible, near IR (0.78-2.5 µm), thermal IR (8-14 µm), microwave
+  (2.4-2.5 GHz) and FM radio (88-108 MHz), each tabulated at 401 wavelengths (log-spaced
+  for the wide ones). Visible light is CIE XYZ as before; the other bands split into three
+  overlapping sub-bands shown as false color (red the longest wavelengths). The scene file
+  now describes materials for every band (`scene_description.*`), and `band_scene` builds
+  the band's `Scene`: `band_material` picks the surface from the library (measured
+  reflectance where it covers the band, else n + ik: opaque or metallic as a conductor,
+  otherwise a dielectric absorbing 4πk/λ), roughness fades with wavelength, perforated
+  metal passes wavelengths below twice its holes, and `band_daylight` gives each band its
+  sky and sun (none in X-rays, a 5772 K blackbody sun and a 0.5·B(288 K) sky in thermal
+  IR, cold sky in microwave, galactic noise in radio). Sources (`sources.*`): a tungsten
+  X-ray tube (Kramers bremsstrahlung plus K lines, 2.5 mm Al filtration), the magnetron and
+  FM transmitter as narrow lines; powered emitters radiate their power evenly from their
+  surface. Everything glows at its temperature by Kirchhoff's law (1 − albedo for diffuse
+  surfaces, one minus the sampled reflection weight for conductors, the absorbed fraction
+  inside dielectrics); a GPU test checks diffuse, smooth and rough metal and absorbing glass
+  in a 300 K enclosure against B(T). Hero wavelengths are importance sampled from a table
+  (part even, part sensor, part light spectra), so a 10 MHz line in a 100 MHz band is found.
+  The aperture blurs camera rays by the Airy pattern at the hero wavelength (cut off at 90°,
+  which turns into a cosine lobe when the wavelength is longer than the sensor). The scene
+  gained temperatures (people, lamps, hot water, sunlit ground), the X-ray tube's exit
+  window, a hollow microwave with an 800 W magnetron and a door screen with a broken corner,
+  the 50 kW FM antenna, a radiolucent bed and a stud partition, and three cameras
+  ("Detector view", "Through the wall", "Microwave"). `ems-check --band <key> --aperture
+  <m>` renders a band, choosing a display range from the image (a black level and exposure,
+  as a thermal camera's automatic gain) and printing the received power (dBm, a
+  single-mode antenna with the same gain in every direction, from a separate estimate of
+  the radiance averaged over the whole sphere, so sources behind the viewer count) in
+  microwave and radio. The `ems` app has the band selector, the sensor width,
+  automatic range, the signal readout and an overlay mode: the band blended over a grey
+  visible or thermal image traced alongside, with a marker on the source found by centroid
+  localization. Outcomes: window glass is opaque in thermal IR (the "Window view" shows it
+  like the wall) while people, lamps and the hot mug glow; the X-ray tube shows through the
+  partition and the patient's spine and femurs in the radiograph; the FM signal is +22.5 dBm
+  in view of the tower and +14 dBm behind the hospital walls; the microwave leak glows from
+  the broken corner. Known limitations:
+  - **No scatter of X-rays** (Compton, Rayleigh): the X-ray views are dark except along
+    straight lines to the tube, so a radiograph needs a camera looking at the tube.
+  - **Geometric optics at long wavelengths**: the only diffraction is the sensor's Airy
+    blur. Holes are open to every wavelength (the door screen's cutoff is a material rule,
+    and the broken corner is made wide enough to pass 12 cm), walls don't diffract, and
+    there is no interference or standing waves.
+  - **Sources behind the viewer**: the diffraction pattern is cut off at 90°, so a radio
+    source behind the camera (the FM tower from "Through the wall" or "Hospital room") is
+    only seen in the image by its reflections, which camera rays find by chance: those
+    images stay speckled for a long time (the readout, which looks in every direction,
+    settles in a few samples). Mirror images of sources in smooth walls and ground are
+    also found only by chance, so readouts wander by a few dB while they converge.
+  - **Emitters are Lambertian**: the X-ray beam isn't collimated, and the magnetron's and
+    FM antenna's radiation patterns are ignored.
+  - **The microwave is empty**: nothing absorbs inside, so most of the 800 W leaks out (paths
+    end after 16 bounces, which caps it).
+  - **Temperatures are per material**: no heat flow, so the sunlit floor patch indoors is
+    no warmer than the rest of the floor.
+  - **Noisy false color**: each sub-band gets about one of the four hero wavelengths per
+    path, so the band views need more samples than visible light for the same noise; the
+    minimum display span (10% of the black level, ~6 K in thermal IR) keeps a scene at one
+    temperature from being stretched into noise.
+  - **Rough dielectrics lose a little light** (single-scattering GGX) without emitting it
+    in its place; conductors don't.
+  - The app's automatic range, signal readout and source marker read the image back every
+    30 frames (the range eases towards each new reading), and the overlay's base image halves the frame rate; there is one marker
+    (the brightest region's centroid).
 
 ### 6. Later
 - Participating media and Rayleigh scattering (`λ⁻⁴`) for haze and the sky.

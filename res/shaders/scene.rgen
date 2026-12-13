@@ -12,9 +12,10 @@
 // Adds one sample per pixel to the accumulation image and writes the running average to
 // the display image.
 //
-// The shaded view is a spectral path tracer: each path carries four hero wavelengths, and
-// the light it finds (spectral radiance, W m^-2 sr^-1 nm^-1) is accumulated as CIE XYZ
-// (cd m^-2). The display shows it as sRGB at the camera's exposure.
+// The shaded view is a spectral path tracer: each path carries four hero wavelengths from
+// the band, and the light it finds (spectral radiance, W m^-2 sr^-1 nm^-1) is accumulated
+// as the sensor's three channels: CIE XYZ (cd m^-2) for visible light, shown as sRGB, or
+// false color for the other bands. The display shows them at the camera's exposure.
 //
 // All rays are traced from here (not from the hit shader), so this works on devices that
 // only support a ray recursion depth of 1.
@@ -22,6 +23,8 @@
 layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
 layout(set = 0, binding = 1, rgba32f) uniform image2D accumulation;
 layout(set = 0, binding = 2, rgba8) uniform writeonly image2D display;
+// Each pixel's estimate of the average channels over all directions (microwave and radio).
+layout(set = 0, binding = 10, rgba32f) uniform image2D surroundings;
 
 layout(set = 0, binding = 6) readonly buffer Materials {
     MaterialRecord materials[];
@@ -49,6 +52,8 @@ layout(push_constant) uniform Constants {
     uint  view_mode;
     uint  sample_index;   // How many samples are already accumulated (0 starts over).
     float exposure_scale; // Multiplies luminance (cd m^-2) to give display values.
+    float aperture_m;     // The sensor's width, for diffraction (0 for none).
+    vec4  black_level;    // Subtracted from the channels before the exposure (xyz).
 } constants;
 
 layout(location = 0) rayPayloadEXT RayPayload payload;
@@ -76,12 +81,15 @@ const float sun_solid_angle   = 6.798e-5; // 2 pi (1 - cos_sun_radius) steradian
 const float smooth_roughness  = 0.001;
 
 // How many glass surfaces a shadow ray passes through before it gives up.
-const int   max_shadow_surfaces = 8;
+const int   max_shadow_surfaces = 16;
 
 // Which kind of reflection `surface_response` evaluates.
 const int   diffuse_lobe    = 0;
 const int   conductor_lobe  = 1;
 const int   dielectric_lobe = 2; // Reflection off the outside of a dielectric.
+
+// `ltb::ems::airy_table_max_energy`.
+const float airy_table_max_energy = 0.99;
 
 // The distance at which the depth view is half as bright as up close, in meters.
 const float depth_half_distance = 5.0;
@@ -132,9 +140,13 @@ vec4 transmittance(vec3 position, vec3 direction, float distance, vec4 wavelengt
         if (material.surface != dielectric_surface) {
             return vec4(0.0);
         }
+        // The ray doesn't bend, so its angle is the outside one at both surfaces. Where light
+        // leaves, it does so at the inside angle that refracts to this one, and Fresnel
+        // transmission is the same both ways for such a pair: so both surfaces use the
+        // outside-to-inside form. (The inside-to-outside form at the outside angle would
+        // reflect everything past the critical angle.)
         vec4 eta = spectrum_values(material.ior_n_spectrum, wavelengths_nm);
-        result *= 1.0 - fresnel_dielectric(abs(dot(payload.normal, direction)), payload.entering ? vec4(1.0) : eta,
-                                           payload.entering ? eta : vec4(1.0));
+        result *= 1.0 - fresnel_dielectric(abs(dot(payload.normal, direction)), vec4(1.0), eta);
         if (!payload.entering) {
             result *= exp(-spectrum_values(material.absorption_spectrum, wavelengths_nm) * payload.distance);
         }
@@ -147,12 +159,12 @@ vec4 transmittance(vec3 position, vec3 direction, float distance, vec4 wavelengt
     return vec4(0.0);
 }
 
-// A point on an emitter, picked with probability proportional to area times luminance: the
-// direction and distance to it from `position`, and the radiance it sends towards
-// `position` divided by the probability density of picking that direction. False if the
-// point faces away.
+// A point on an emitter, picked with probability proportional to area times the sensor's
+// response: the direction and distance to it from `position`, the probability density
+// (per steradian) of picking that direction, and the radiance it sends towards `position`
+// divided by that density. False if the point faces away.
 bool sample_emitter(vec3 position, vec4 wavelengths_nm, inout uint random_state,
-                    out vec3 direction, out float distance, out vec4 radiance_over_density) {
+                    out vec3 direction, out float distance, out float density, out vec4 radiance_over_density) {
     uint count = lighting.emitter_count;
     if (count == 0) {
         return false;
@@ -191,7 +203,7 @@ bool sample_emitter(vec3 position, vec4 wavelengths_nm, inout uint random_state,
         return false;
     }
     // Area density (probability / area) converted to solid angle.
-    float density         = (emitter.p1_probability.w / area) * distance2 / cosine_at_light;
+    density               = (emitter.p1_probability.w / area) * distance2 / cosine_at_light;
     MaterialRecord light  = materials[uint(emitter.p2_material.w)];
     radiance_over_density = spectrum_values(light.emission_spectrum, wavelengths_nm) / density;
     return true;
@@ -232,8 +244,9 @@ vec4 direct_light(int lobe, vec3 position, mat3 frame, vec3 view, float alpha, M
     }
     vec3  direction;
     float distance;
+    float density;
     vec4  radiance_over_density;
-    if (sample_emitter(position, wavelengths_nm, random_state, direction, distance, radiance_over_density)) {
+    if (sample_emitter(position, wavelengths_nm, random_state, direction, distance, density, radiance_over_density)) {
         vec4 response = surface_response(lobe, frame, view, direction, alpha, material, wavelengths_nm);
         if (any(greaterThan(response, vec4(0.0)))) {
             // Stop just short of the emitter.
@@ -244,9 +257,152 @@ vec4 direct_light(int lobe, vec3 position, mat3 frame, vec3 view, float alpha, M
     return light;
 }
 
+// The x = pi D sin(theta) / lambda within which an Airy pattern holds `energy` of its power
+// (`ltb::ems::airy_radius_table`, then the asymptote 1 - 2 / (pi x)). Interpolates x^2,
+// which is linear in the energy near the center (energy = x^2 / 4), so even a pattern cut
+// off within the first few table entries (radio) is sampled correctly.
+float airy_radius(float energy) {
+    if (energy >= airy_table_max_energy) {
+        return 2.0 / (pi * (1.0 - energy));
+    }
+    float position = energy / airy_table_max_energy * float(samples_per_spectrum - 1);
+    uint  lower    = min(uint(position), samples_per_spectrum - 2);
+    uint  base     = airy_radius_table * samples_per_spectrum + lower;
+    float x0       = spectra[base];
+    float x1       = spectra[base + 1];
+    return sqrt(mix(x0 * x0, x1 * x1, position - float(lower)));
+}
+
+// The fraction of an Airy pattern's power within `x`: the inverse of `airy_radius`.
+float airy_energy(float x) {
+    uint base = airy_radius_table * samples_per_spectrum;
+    if (x >= spectra[base + samples_per_spectrum - 1]) {
+        return max(1.0 - 2.0 / (pi * x), airy_table_max_energy);
+    }
+    uint low  = 0;
+    uint high = samples_per_spectrum - 2;
+    while (low < high) {
+        uint middle = (low + high + 1) / 2;
+        if (spectra[base + middle] <= x) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    float x0       = spectra[base + low];
+    float x1       = spectra[base + low + 1];
+    float fraction = clamp((x * x - x0 * x0) / max(x1 * x1 - x0 * x0, 1e-12), 0.0, 1.0);
+    return (float(low) + fraction) / float(samples_per_spectrum - 1) * airy_table_max_energy;
+}
+
+// The density of the energy sampled by `airy_radius` per unit of x^2, at `x`: constant
+// between table entries (where x^2 is interpolated linearly), 1 / (pi x^3) on the asymptote.
+float airy_energy_per_x2(float x) {
+    uint base = airy_radius_table * samples_per_spectrum;
+    if (x >= spectra[base + samples_per_spectrum - 1]) {
+        return 1.0 / (pi * x * x * x);
+    }
+    uint low  = 0;
+    uint high = samples_per_spectrum - 2;
+    while (low < high) {
+        uint middle = (low + high + 1) / 2;
+        if (spectra[base + middle] <= x) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    float x0 = spectra[base + low];
+    float x1 = spectra[base + low + 1];
+    return (airy_table_max_energy / float(samples_per_spectrum - 1)) / max(x1 * x1 - x0 * x0, 1e-30);
+}
+
+// The probability density (per steradian) that `diffract` turns `central` into
+// `direction` at `wavelength_nm`. With x = max_x sin(theta) and the solid angle
+// d(sin^2 theta) d(phi) / (2 cos theta), it is (dE / dx^2) max_x^2 cos(theta) / (pi E(max_x)).
+float diffraction_density(vec3 central, vec3 direction, float wavelength_nm) {
+    float cos_theta = dot(central, direction);
+    if (cos_theta <= 0.0) {
+        return 0.0;
+    }
+    float max_x     = pi * constants.aperture_m / (wavelength_nm * 1e-9);
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    return airy_energy_per_x2(sin_theta * max_x) * max_x * max_x * cos_theta / (pi * airy_energy(max_x));
+}
+
+// Above this x = pi D / lambda the diffraction pattern's central disk is under ~4 mrad
+// (about a pixel), too narrow for sampling emitters from the camera to help (visible and
+// infrared light); below it (microwave, radio) emitters are sampled from the camera too.
+const float max_x_for_camera_light_sampling = 1000.0;
+
+// Whether emitters are sampled from the camera at `wavelength_nm`.
+bool samples_lights_from_camera(float wavelength_nm) {
+    return pi * constants.aperture_m / (wavelength_nm * 1e-9) < max_x_for_camera_light_sampling;
+}
+
+// How much an emitter's light counts when found by sampling the emitter from the camera
+// (density `light_density`) rather than by a diffracted camera ray (`ray_density`), if
+// emitters are sampled from the camera at all: the balance heuristic (Veach 1997). The
+// camera ray's share is one minus this.
+float camera_light_weight(float light_density, float ray_density) {
+    return light_density / (light_density + ray_density);
+}
+
+// Diffraction by the sensor's circular aperture (`constants.aperture_m`): turns `direction`
+// by an angle drawn from the Airy pattern at `wavelength_nm`, so averaging samples
+// convolves the image with it. Where the pattern is wider than a hemisphere (wavelengths
+// longer than the aperture), only its part within 90 degrees is drawn from.
+vec3 diffract(vec3 direction, float wavelength_nm, inout uint random_state) {
+    float max_x     = pi * constants.aperture_m / (wavelength_nm * 1e-9); // At 90 degrees.
+    float x         = airy_radius(random_float(random_state) * airy_energy(max_x));
+    float sin_theta = min(x / max_x, 1.0);
+    float phi       = 2.0 * pi * random_float(random_state);
+    vec3  local     = vec3(sin_theta * cos(phi), sin_theta * sin(phi), sqrt(max(0.0, 1.0 - sin_theta * sin_theta)));
+    return normal_frame(direction) * local;
+}
+
+// From this wavelength on (1 mm: microwave and radio), each sample also estimates the
+// average radiance over all directions, for the received power (`received_power_w`).
+const float long_wavelength_nm = 1.0e6;
+
+vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, float diffraction_density_of_ray,
+                inout uint random_state);
+
+// The spectral radiance averaged over all directions around `origin` (an estimate): what a
+// receiver much smaller than the wavelength picks up, from behind as well as in front. A
+// direction picked uniformly over the sphere, and a point on an emitter, combined by the
+// balance heuristic.
+vec4 surroundings_radiance(vec3 origin, vec4 wavelengths_nm, inout uint random_state) {
+    const float sphere_density = 1.0 / (4.0 * pi);
+
+    vec4  radiance = vec4(0.0);
+    vec3  to_light;
+    float light_distance;
+    float light_density;
+    vec4  radiance_over_density;
+    if (sample_emitter(origin, wavelengths_nm, random_state, to_light, light_distance, light_density,
+                       radiance_over_density)) {
+        radiance += camera_light_weight(light_density, sphere_density) * sphere_density * radiance_over_density
+                  * transmittance(origin, to_light, light_distance - 2.0 * min_distance, wavelengths_nm);
+    }
+
+    vec2  random    = random_vec2(random_state);
+    float cos_theta = 1.0 - 2.0 * random.x;
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    float phi       = 2.0 * pi * random.y;
+    vec3  direction = vec3(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
+    // The average is the integral over the sphere times the sphere density, which cancels
+    // the sampling density.
+    return radiance + path_trace(origin, direction, wavelengths_nm, sphere_density, random_state);
+}
+
 // The spectral radiance arriving along a ray from `origin` in `direction`, at four
-// wavelengths.
-vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint random_state) {
+// wavelengths. `diffraction_density_of_ray` is the probability density of the camera ray's
+// direction when emitters are also sampled from the camera (emitters it hits straight on
+// share their light with that sampling), or negative when they aren't.
+vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, float diffraction_density_of_ray,
+                inout uint random_state) {
+    vec3 camera = origin;
     bool has_sun          = lighting.direction_to_sun.w > 0.0;
     vec3 direction_to_sun = lighting.direction_to_sun.xyz;
     vec4 sun_irradiance   = spectrum_values(lighting.sun_spectrum, wavelengths_nm);
@@ -264,6 +420,10 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
     // onto diffuse surfaces by mirrors and glass): a path tracer finds them only by hitting
     // the light at random, which takes far too many samples for small lights like the sun.
     bool lights_count = true;
+
+    // Whether the path so far is a straight line from the camera through dielectrics (as
+    // emitter samples from the camera are).
+    bool straight = true;
 
     for (int bounce = 0; bounce <= max_bounces; ++bounce) {
         trace(origin, direction);
@@ -287,13 +447,23 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
         vec3 position = hit + normal * min_distance; // Just off the surface, on the ray's side.
 
         if (entering && lights_count) {
-            radiance += throughput * spectrum_values(material.emission_spectrum, wavelengths_nm);
+            float weight = 1.0;
+            if (straight && diffraction_density_of_ray >= 0.0 && material.emitter_density_per_m2 > 0.0) {
+                vec3  to_hit        = hit - camera;
+                float light_density = material.emitter_density_per_m2 * dot(to_hit, to_hit)
+                                    / max(abs(dot(normal, direction)), 1e-6);
+                weight              = 1.0 - camera_light_weight(light_density, diffraction_density_of_ray);
+            }
+            radiance += weight * throughput * spectrum_values(material.emission_spectrum, wavelengths_nm);
         }
 
         if (material.surface == diffuse_surface) {
             // Lambertian: light from the sun directly (it is too small to hit by chance), then
             // a bounce in a random direction for everything else.
-            throughput *= spectrum_values(material.albedo_spectrum, wavelengths_nm);
+            // Kirchhoff: it emits what it doesn't reflect (emissivity 1 - albedo).
+            vec4 albedo = spectrum_values(material.albedo_spectrum, wavelengths_nm);
+            radiance   += throughput * (1.0 - albedo) * planck_radiances(wavelengths_nm, material.temperature_k);
+            throughput *= albedo;
             if (any(greaterThan(throughput, vec4(0.0)))) {
                 radiance += throughput * direct_light(diffuse_lobe, position, normal_frame(normal), vec3(0.0, 0.0, 1.0), 0.0,
                                                       material, wavelengths_nm, sun_irradiance, random_state);
@@ -305,9 +475,12 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
             vec4 n = spectrum_values(material.ior_n_spectrum, wavelengths_nm);
             vec4 k = spectrum_values(material.ior_k_spectrum, wavelengths_nm);
 
+            // The fraction reflected along the sampled direction, and where to.
+            straight = false;
+            vec4 reflected;
             if (material.roughness < smooth_roughness) {
-                throughput *= fresnel_conductor(dot(view, normal), n, k);
-                direction  = reflect(direction, normal);
+                reflected = fresnel_conductor(dot(view, normal), n, k);
+                direction = reflect(direction, normal);
             } else {
                 // A microfacet seen from the view, then a mirror reflection off it.
                 float alpha  = material.roughness;
@@ -318,18 +491,32 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
 
                 vec3 m = sample_ggx_visible_normal(v, alpha, random_vec2(random_state));
                 vec3 l = reflect(-v, m);
-                if (l.z <= 0.0) {
-                    break; // Into the surface: shadowed by other microfacets.
-                }
-                throughput *= fresnel_conductor(dot(v, m), n, k) * (ggx_masking_shadowing(v, l, alpha) / ggx_masking(v, alpha));
-                direction   = frame * l;
-                lights_count  = false;
+                // Into the surface: shadowed by other microfacets, so nothing is reflected.
+                reflected    = l.z <= 0.0
+                    ? vec4(0.0)
+                    : fresnel_conductor(dot(v, m), n, k) * (ggx_masking_shadowing(v, l, alpha) / ggx_masking(v, alpha));
+                direction    = frame * l;
+                lights_count = false;
+            }
+
+            // Kirchhoff: it emits what it doesn't reflect. The sampled reflection's weight
+            // averages to the surface's directional albedo, so one minus it averages to the
+            // emissivity, rough or smooth.
+            if (material.temperature_k > 0.0) {
+                radiance += throughput * (1.0 - reflected) * planck_radiances(wavelengths_nm, material.temperature_k);
+            }
+            throughput *= reflected;
+            if (all(equal(throughput, vec4(0.0)))) {
+                break;
             }
 
         } else {
-            // Dielectric. Light traveling inside was absorbed on the way (Beer-Lambert).
+            // Dielectric. Light traveling inside was absorbed on the way (Beer-Lambert), and
+            // the inside glowed as much as it absorbed (Kirchhoff).
             if (!entering) {
-                throughput *= exp(-spectrum_values(material.absorption_spectrum, wavelengths_nm) * distance);
+                vec4 transmitted = exp(-spectrum_values(material.absorption_spectrum, wavelengths_nm) * distance);
+                radiance        += throughput * (1.0 - transmitted) * planck_radiances(wavelengths_nm, material.temperature_k);
+                throughput      *= transmitted;
             }
 
             vec4  eta         = spectrum_values(material.ior_n_spectrum, wavelengths_nm);
@@ -353,9 +540,11 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
             vec4  fresnel   = fresnel_dielectric(dot(v, m), eta_outside, eta_inside);
             float p_reflect = fresnel.x;
             vec3  l;
-            if (random_float(random_state) < p_reflect) {
+            // (Total internal reflection always reflects: p_reflect is exactly 1.)
+            if (p_reflect >= 1.0 || random_float(random_state) < p_reflect) {
                 throughput *= fresnel / p_reflect;
                 l           = reflect(-v, m);
+                straight    = false;
             } else {
                 throughput *= (1.0 - fresnel) / (1.0 - p_reflect);
                 l           = refract(-v, m, eta_outside.x / eta_inside.x);
@@ -407,9 +596,45 @@ void main() {
     vec3 direction = normalize(constants.forward.xyz + xy.x * constants.right.xyz - xy.y * constants.up.xyz);
 
     vec3 value;
+    vec3 surrounding = vec3(0.0);
     if (constants.view_mode == shaded_view) {
-        vec4 wavelengths_nm = hero_wavelengths(random_float(random_state));
-        value = radiance_to_xyz(path_trace(origin, direction, wavelengths_nm, random_state), wavelengths_nm);
+        vec4 density_nm;
+        vec4 wavelengths_nm = hero_wavelengths(random_float(random_state), density_nm);
+        vec4  radiance        = vec4(0.0);
+        float ray_density     = -1.0;
+        if (constants.aperture_m > 0.0) {
+            // The hero wavelength's blur stands in for all four.
+            vec3 central = direction;
+            direction    = diffract(central, wavelengths_nm.x, random_state);
+            if (samples_lights_from_camera(wavelengths_nm.x)) {
+                ray_density = diffraction_density(central, direction, wavelengths_nm.x);
+            }
+
+            // Emitters seen through a wide blur (radio, microwave) are rarely hit by a
+            // diffracted ray, so also sample one from the camera, weighted by the
+            // diffraction pattern towards it.
+            vec3  to_light;
+            float light_distance;
+            float light_density;
+            vec4  radiance_over_density;
+            if (samples_lights_from_camera(wavelengths_nm.x)
+                && sample_emitter(origin, wavelengths_nm, random_state, to_light, light_distance, light_density,
+                                  radiance_over_density)) {
+                float pattern = diffraction_density(central, to_light, wavelengths_nm.x);
+                float weight  = camera_light_weight(light_density, pattern);
+                if (pattern > 0.0) {
+                    radiance += weight * pattern * radiance_over_density
+                              * transmittance(origin, to_light, light_distance - 2.0 * min_distance, wavelengths_nm);
+                }
+            }
+        }
+        radiance += path_trace(origin, direction, wavelengths_nm, ray_density, random_state);
+        value     = radiance_to_channels(radiance, wavelengths_nm, density_nm);
+
+        if (lighting.grid_first_nm >= long_wavelength_nm) {
+            surrounding = radiance_to_channels(surroundings_radiance(origin, wavelengths_nm, random_state), wavelengths_nm,
+                                               density_nm);
+        }
     } else {
         trace(origin, direction);
         if (!payload.hit) {
@@ -421,18 +646,23 @@ void main() {
         }
     }
 
-    vec4 sum = vec4(value, 1.0);
+    vec4 sum              = vec4(value, 1.0);
+    vec4 surrounding_sum  = vec4(surrounding, 1.0);
     if (constants.sample_index > 0) {
-        sum += imageLoad(accumulation, pixel);
+        sum             += imageLoad(accumulation, pixel);
+        surrounding_sum += imageLoad(surroundings, pixel);
     }
     imageStore(accumulation, pixel, sum);
+    imageStore(surroundings, pixel, surrounding_sum);
 
     vec3 average = sum.rgb / sum.a;
 
-    // Light (XYZ) is exposed and encoded for display. The other views are data, shown as
-    // they are.
-    vec3 shown = constants.view_mode == shaded_view
-        ? linear_to_srgb(xyz_to_linear_srgb * (average * constants.exposure_scale))
-        : average;
+    // Light is exposed and encoded for display: XYZ through sRGB's primaries, false color
+    // as it is. The other views are data, shown as they are.
+    vec3 shown = average;
+    if (constants.view_mode == shaded_view) {
+        vec3 exposed = max(average - constants.black_level.xyz, vec3(0.0)) * constants.exposure_scale;
+        shown        = linear_to_srgb((lighting.grid_flags & cie_xyz_flag) != 0 ? xyz_to_linear_srgb * exposed : exposed);
+    }
     imageStore(display, pixel, vec4(shown, 1.0));
 }

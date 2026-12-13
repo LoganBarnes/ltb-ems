@@ -34,13 +34,18 @@ protected:
 
     auto create( Scene const& scene ) const -> utils::Result< GpuScene >
     {
-        return GpuScene::create( gpu( ), command_pool( ), queue( ), scene, spectra_->cie_1931 );
+        return GpuScene::create(
+            gpu( ),
+            command_pool( ),
+            queue( ),
+            scene,
+            visible_sensor( spectra_->cie_1931 )
+        );
     }
 
     auto pack( Scene const& scene ) const -> PackedScene
     {
-        auto const& cmfs = spectra_->cie_1931;
-        return pack_scene( scene, cmfs.x_bar, cmfs.y_bar, cmfs.z_bar );
+        return pack_scene( scene, visible_sensor( spectra_->cie_1931 ) );
     }
 
 private:

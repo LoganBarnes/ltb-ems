@@ -3,9 +3,13 @@
 // ///////////////////////////////////////////////////////////////////////////////////////
 #include "ltb/ems/scene.hpp"
 
+// project
+#include "ltb/ems/optics.hpp"
+
 // standard
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <format>
 #include <numeric>
 #include <ranges>
@@ -74,19 +78,29 @@ struct ToInstanceRecord
     }
 };
 
-auto append_spectrum( PackedScene& packed, Spectrum const& spectrum ) -> uint32
+/// \brief Appends a table of `band_sample_count` values.
+auto append_table( PackedScene& packed, std::vector< float32 > const& values ) -> uint32
 {
-    auto const index = static_cast< uint32 >( packed.spectra.size( ) / visible_grid.count );
-    packed.spectra.append_range( sample( spectrum, visible_grid ) );
+    auto const index = static_cast< uint32 >( packed.spectra.size( ) / band_sample_count );
+    packed.spectra.append_range( values );
     return index;
 }
 
-auto pack_lighting( PackedScene& packed, Lighting const& lighting ) -> void
+auto append_spectrum( PackedScene& packed, Spectrum const& spectrum, SpectralGrid const& grid )
+    -> uint32
 {
-    packed.lighting.sky_spectrum = append_spectrum( packed, lighting.sky_radiance_w_m2_sr_nm );
+    return append_table( packed, sample( spectrum, grid ) );
+}
+
+auto pack_lighting( PackedScene& packed, Lighting const& lighting, SpectralGrid const& grid )
+    -> void
+{
+    packed.lighting.sky_spectrum
+        = append_spectrum( packed, lighting.sky_radiance_w_m2_sr_nm, grid );
     packed.lighting.sun_spectrum = append_spectrum(
         packed,
-        lighting.sun ? lighting.sun->irradiance_w_m2_nm : constant_spectrum( 0.0F )
+        lighting.sun ? lighting.sun->irradiance_w_m2_nm : constant_spectrum( 0.0F ),
+        grid
     );
 
     if ( lighting.sun )
@@ -96,34 +110,148 @@ auto pack_lighting( PackedScene& packed, Lighting const& lighting ) -> void
     }
 }
 
-/// \brief Whether `spectrum` changes over the visible range.
-auto varies( Spectrum const& spectrum ) -> bool
+/// \brief Below this change in refractive index across the band, a dielectric isn't
+///        dispersive.
+constexpr auto dispersive_index_change = 1e-4F;
+
+/// \brief Whether `spectrum` changes by more than `change` over `grid`.
+auto varies_by( Spectrum const& spectrum, SpectralGrid const& grid, float32 const change ) -> bool
 {
-    auto const [ lowest, highest ] = std::ranges::minmax( sample( spectrum, visible_grid ) );
-    return ( highest - lowest ) > 1e-6F;
+    auto const [ lowest, highest ] = std::ranges::minmax( sample( spectrum, grid ) );
+    return ( highest - lowest ) > change;
 }
 
 /// \brief Appends a material's spectra and returns the record that points to them.
 struct PackMaterial
 {
-    PackedScene& packed;
+    PackedScene&        packed;
+    SpectralGrid const& grid;
 
     auto operator( )( Material const& material ) const -> MaterialRecord
     {
-        auto const dispersive
-            = ( Surface::Dielectric == material.surface ) && varies( material.ior_n );
+        // Dispersion only shows where wavelengths bend apart by more than ~1e-4 rad, which
+        // takes an index that changes by more than ~1e-4 across the band (X-rays' 1 - 1e-7
+        // never does).
+        auto const dispersive = ( Surface::Dielectric == material.surface )
+                             && varies_by( material.ior_n, grid, dispersive_index_change );
         return {
             .surface             = static_cast< uint32 >( material.surface ),
-            .albedo_spectrum     = append_spectrum( packed, material.albedo ),
-            .ior_n_spectrum      = append_spectrum( packed, material.ior_n ),
-            .ior_k_spectrum      = append_spectrum( packed, material.ior_k ),
-            .absorption_spectrum = append_spectrum( packed, material.absorption_per_m ),
-            .emission_spectrum   = append_spectrum( packed, material.emission_w_m2_sr_nm ),
+            .albedo_spectrum     = append_spectrum( packed, material.albedo, grid ),
+            .ior_n_spectrum      = append_spectrum( packed, material.ior_n, grid ),
+            .ior_k_spectrum      = append_spectrum( packed, material.ior_k, grid ),
+            .absorption_spectrum = append_spectrum( packed, material.absorption_per_m, grid ),
+            .emission_spectrum   = append_spectrum( packed, material.emission_w_m2_sr_nm, grid ),
             .roughness           = material.roughness,
             .flags               = dispersive ? dispersive_flag : 0U,
+            .temperature_k       = material.temperature_k,
         };
     }
 };
+
+/// \brief How strongly the sensor responds to `spectrum`: the sum over its channels of the
+///        integral of their product.
+auto sensor_signal( Spectrum const& spectrum, Sensor const& sensor ) -> float64
+{
+    auto total = 0.0;
+    for ( auto const& channel : sensor.channels )
+    {
+        total += static_cast< float64 >( integrate_product( spectrum, channel, sensor.grid ) );
+    }
+    return total;
+}
+
+/// \brief Each grid interval's share of `values` (sampled on `grid`), by the trapezoid
+///        rule; all zero if `values` integrate to zero.
+auto interval_shares( std::vector< float32 > const& values, SpectralGrid const& grid )
+    -> std::vector< float64 >
+{
+    auto shares = std::vector< float64 >( grid.count - 1U );
+    auto total  = 0.0;
+    for ( auto index = 0U; index + 1U < grid.count; ++index )
+    {
+        auto const width = static_cast< float64 >(
+            grid.wavelength_nm( index + 1U ) - grid.wavelength_nm( index )
+        );
+        shares[ index ] = 0.5
+                        * ( std::abs( static_cast< float64 >( values[ index ] ) )
+                            + std::abs( static_cast< float64 >( values[ index + 1U ] ) ) )
+                        * width;
+        total += shares[ index ];
+    }
+    for ( auto& share : shares )
+    {
+        share = total > 0.0 ? share / total : 0.0;
+    }
+    return shares;
+}
+
+/// \brief Adds a light's interval shares (if it has any light in the band) and counts it.
+struct AddLightShares
+{
+    SpectralGrid const&     grid;
+    std::vector< float64 >& totals;
+    int32&                  count;
+
+    auto operator( )( Spectrum const& spectrum ) const -> void
+    {
+        auto const shares = interval_shares( sample( spectrum, grid ), grid );
+        if ( std::ranges::any_of( shares, []( float64 const share ) { return share > 0.0; } ) )
+        {
+            std::ranges::transform( totals, shares, totals.begin( ), std::plus{ } );
+            ++count;
+        }
+    }
+};
+
+/// \brief The cumulative probability of picking each grid interval for a hero wavelength
+///        (see `pack_scene`): `band_sample_count` values from 0 to 1.
+auto wavelength_cdf( Scene const& scene, Sensor const& sensor ) -> std::vector< float32 >
+{
+    auto const& grid      = sensor.grid;
+    auto const  intervals = grid.count - 1U;
+
+    // The sensor's total response, and each light's spectrum with equal weight.
+    auto response = std::vector< float32 >( grid.count, 0.0F );
+    for ( auto const& channel : sensor.channels )
+    {
+        std::ranges::
+            transform( response, sample( channel, grid ), response.begin( ), std::plus{ } );
+    }
+    auto const sensor_shares = interval_shares( response, grid );
+
+    auto light_shares = std::vector< float64 >( intervals, 0.0 );
+    auto light_count  = 0;
+    auto add_light    = AddLightShares{ grid, light_shares, light_count };
+    for ( auto const& material : scene.materials )
+    {
+        add_light( material.emission_w_m2_sr_nm );
+    }
+    if ( scene.lighting.sun )
+    {
+        add_light( scene.lighting.sun->irradiance_w_m2_nm );
+    }
+    add_light( scene.lighting.sky_radiance_w_m2_sr_nm );
+
+    // An even spread keeps every wavelength possible (thermal emission is everywhere).
+    auto const even_weight   = light_count > 0 ? 0.2 : 0.4;
+    auto const sensor_weight = light_count > 0 ? 0.4 : 0.6;
+    auto const light_weight  = light_count > 0 ? 0.4 / static_cast< float64 >( light_count ) : 0.0;
+
+    auto cdf = std::vector< float32 >( grid.count, 0.0F );
+    auto sum = 0.0;
+    for ( auto index = 0U; index < intervals; ++index )
+    {
+        sum += ( even_weight / intervals ) + ( sensor_weight * sensor_shares[ index ] )
+             + ( light_weight * light_shares[ index ] );
+        cdf[ index + 1U ] = static_cast< float32 >( sum );
+    }
+    for ( auto& value : cdf )
+    {
+        value = static_cast< float32 >( static_cast< float64 >( value ) / sum );
+    }
+    cdf.back( ) = 1.0F;
+    return cdf;
+}
 
 auto validate_material( Material const& material ) -> utils::Result< void >
 {
@@ -228,16 +356,21 @@ auto world_position( Instance const& instance, TriangleMesh const& mesh, size_t 
 }
 
 /// \brief Every triangle of every instance whose material emits, in world space, with the
-///        probabilities of picking each (proportional to area times luminance).
-auto pack_emitters( PackedScene& packed, Scene const& scene, Spectrum const& y_bar ) -> void
+///        probabilities of picking each (proportional to area times how strongly the sensor
+///        responds to its emission).
+auto pack_emitters( PackedScene& packed, Scene const& scene, Sensor const& sensor ) -> void
 {
+    auto signals = std::vector< float64 >{ };
+    for ( auto const& material : scene.materials )
+    {
+        signals.push_back( sensor_signal( material.emission_w_m2_sr_nm, sensor ) );
+    }
+
     auto weights = std::vector< float64 >{ };
     for ( auto const& instance : scene.instances )
     {
-        auto const& material = scene.materials[ instance.material ];
-        auto const  luminance
-            = integrate_product( material.emission_w_m2_sr_nm, y_bar, visible_grid );
-        if ( luminance <= 0.0F )
+        auto const signal = signals[ instance.material ];
+        if ( signal <= 0.0 )
         {
             continue;
         }
@@ -252,9 +385,7 @@ auto pack_emitters( PackedScene& packed, Scene const& scene, Spectrum const& y_b
             {
                 continue;
             }
-            weights.push_back(
-                static_cast< float64 >( area ) * static_cast< float64 >( luminance )
-            );
+            weights.push_back( static_cast< float64 >( area ) * signal );
             packed.emitters.push_back( {
                 .p0_cdf         = glm::vec4( p0, 0.0F ),
                 .p1_probability = glm::vec4( p1, 0.0F ),
@@ -276,6 +407,11 @@ auto pack_emitters( PackedScene& packed, Scene const& scene, Spectrum const& y_b
     {
         packed.emitters.back( ).p0_cdf.w = 1.0F; // Exactly, despite rounding.
     }
+    for ( auto index = 0UZ; ( total > 0.0 ) && ( index < packed.materials.size( ) ); ++index )
+    {
+        packed.materials[ index ].emitter_density_per_m2
+            = static_cast< float32 >( signals[ index ] / total );
+    }
     packed.lighting.emitter_count = static_cast< uint32 >( packed.emitters.size( ) );
     if ( packed.emitters.empty( ) )
     {
@@ -285,27 +421,53 @@ auto pack_emitters( PackedScene& packed, Scene const& scene, Spectrum const& y_b
 
 } // namespace
 
-auto pack_scene(
-    Scene const&    scene,
-    Spectrum const& x_bar,
-    Spectrum const& y_bar,
-    Spectrum const& z_bar
-) -> PackedScene
+auto pack_scene( Scene const& scene, Sensor const& sensor ) -> PackedScene
 {
-    auto packed = PackedScene{ };
+    auto const& grid   = sensor.grid;
+    auto        packed = PackedScene{ };
     std::ranges::for_each( scene.meshes, PackMesh{ packed } );
     packed.instances = scene.instances | std::views::transform( ToInstanceRecord{ packed.meshes } )
                      | std::ranges::to< std::vector >( );
 
     // In `PackedSpectrum` order.
-    append_spectrum( packed, x_bar );
-    append_spectrum( packed, y_bar );
-    append_spectrum( packed, z_bar );
-    pack_lighting( packed, scene.lighting );
-    packed.materials = scene.materials | std::views::transform( PackMaterial{ packed } )
+    for ( auto const& channel : sensor.channels )
+    {
+        append_spectrum( packed, channel, grid );
+    }
+    pack_lighting( packed, scene.lighting, grid );
+    append_table( packed, wavelength_cdf( scene, sensor ) );
+    append_table( packed, airy_radius_table( ) );
+    packed.materials = scene.materials | std::views::transform( PackMaterial{ packed, grid } )
                      | std::ranges::to< std::vector >( );
-    pack_emitters( packed, scene, y_bar );
+    pack_emitters( packed, scene, sensor );
+
+    packed.lighting.grid_first_nm = grid.first_nm;
+    packed.lighting.grid_step     = grid.logarithmic( ) ? grid.log2_step : grid.step_nm;
+    packed.lighting.grid_flags    = ( grid.logarithmic( ) ? logarithmic_grid_flag : 0U )
+                               | ( sensor.cie_xyz ? cie_xyz_flag : 0U );
+    packed.lighting.display_scale = sensor.display_scale;
     return packed;
+}
+
+auto surface_area_m2( Scene const& scene, uint32 const material ) -> float32
+{
+    auto total = 0.0;
+    for ( auto const& instance : scene.instances )
+    {
+        if ( instance.material != material )
+        {
+            continue;
+        }
+        auto const& mesh = scene.meshes[ instance.mesh ];
+        for ( auto first = 0UZ; first + 2UZ < mesh.indices.size( ); first += 3UZ )
+        {
+            auto const p0 = world_position( instance, mesh, first );
+            auto const p1 = world_position( instance, mesh, first + 1UZ );
+            auto const p2 = world_position( instance, mesh, first + 2UZ );
+            total += 0.5 * static_cast< float64 >( glm::length( glm::cross( p1 - p0, p2 - p0 ) ) );
+        }
+    }
+    return static_cast< float32 >( total );
 }
 
 } // namespace ltb::ems

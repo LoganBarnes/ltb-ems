@@ -6,6 +6,9 @@
 // external
 #include <gtest/gtest.h>
 
+// standard
+#include <algorithm>
+
 namespace ltb::ems
 {
 namespace
@@ -53,15 +56,21 @@ auto two_mesh_scene( ) -> Scene
     };
 }
 
-/// \brief Color matching functions that are easy to recognize once packed.
+/// \brief A visible-light sensor whose channels are easy to recognize once packed.
+auto test_sensor( ) -> Sensor
+{
+    return Sensor{
+        .grid = visible_grid,
+        .channels
+        = { constant_spectrum( 1.0F ), constant_spectrum( 2.0F ), constant_spectrum( 3.0F ) },
+        .cie_xyz       = true,
+        .display_scale = 683.0F,
+    };
+}
+
 auto pack( Scene const& scene ) -> PackedScene
 {
-    return pack_scene(
-        scene,
-        constant_spectrum( 1.0F ),
-        constant_spectrum( 2.0F ),
-        constant_spectrum( 3.0F )
-    );
+    return pack_scene( scene, test_sensor( ) );
 }
 
 /// \brief The packed values of spectrum `index`.
@@ -209,6 +218,12 @@ TEST( SceneTest, FlagsDielectricsWhoseIndexVariesAsDispersive )
     // Only dielectrics refract.
     scene.materials[ 1 ].surface = Surface::Conductor;
     EXPECT_EQ( pack( scene ).materials[ 1 ].flags, 0U );
+
+    // Changes too small to bend wavelengths apart (X-rays) don't count.
+    scene.materials[ 1 ].surface = Surface::Dielectric;
+    scene.materials[ 1 ].ior_n
+        = { .wavelengths_nm = { 400.0F, 700.0F }, .values = { 0.9999990F, 0.9999999F } };
+    EXPECT_EQ( pack( scene ).materials[ 1 ].flags, 0U );
 }
 
 TEST( SceneTest, RejectsASunWithNoDirection )
@@ -219,14 +234,83 @@ TEST( SceneTest, RejectsASunWithNoDirection )
         << error_of( scene );
 }
 
-TEST( SceneTest, PacksTheColorMatchingFunctionsFirst )
+TEST( SceneTest, PacksTheSensorChannelsFirst )
 {
     auto const packed = pack( two_mesh_scene( ) );
 
     ASSERT_EQ( packed.spectra.size( ) % visible_grid.count, 0U );
-    EXPECT_EQ( packed_spectrum( packed, XBarSpectrum ).front( ), 1.0F );
-    EXPECT_EQ( packed_spectrum( packed, YBarSpectrum ).back( ), 2.0F );
-    EXPECT_EQ( packed_spectrum( packed, ZBarSpectrum ).front( ), 3.0F );
+    EXPECT_EQ( packed_spectrum( packed, Channel0Spectrum ).front( ), 1.0F );
+    EXPECT_EQ( packed_spectrum( packed, Channel1Spectrum ).back( ), 2.0F );
+    EXPECT_EQ( packed_spectrum( packed, Channel2Spectrum ).front( ), 3.0F );
+
+    EXPECT_EQ( packed.lighting.grid_first_nm, 380.0F );
+    EXPECT_EQ( packed.lighting.grid_step, 1.0F );
+    EXPECT_EQ( packed.lighting.grid_flags, cie_xyz_flag );
+    EXPECT_EQ( packed.lighting.display_scale, 683.0F );
+}
+
+TEST( SceneTest, PacksAWavelengthSamplingTableFromZeroToOne )
+{
+    auto const cdf = packed_spectrum( pack( two_mesh_scene( ) ), WavelengthCdfTable );
+    EXPECT_EQ( cdf.front( ), 0.0F );
+    EXPECT_NEAR( cdf.back( ), 1.0F, 1e-6F );
+    EXPECT_TRUE( std::ranges::is_sorted( cdf ) );
+}
+
+TEST( SceneTest, SamplesWavelengthsWhereTheLightsShine )
+{
+    // A lamp that only emits at 600-610 nm: the table puts more than the even share there.
+    auto scene                               = two_mesh_scene( );
+    scene.materials[ 0 ].emission_w_m2_sr_nm = Spectrum{
+        .wavelengths_nm = { 599.9F, 600.0F, 610.0F, 610.1F },
+        .values         = { 0.0F, 1.0F, 1.0F, 0.0F }
+    };
+    auto const cdf   = packed_spectrum( pack( scene ), WavelengthCdfTable );
+    auto const share = cdf[ 230 ] - cdf[ 220 ]; // 600 to 610 nm.
+    EXPECT_GT( share, 0.3F );
+    EXPECT_LT( share, 0.5F );
+    ASSERT_FALSE( pack( scene ).emitters.empty( ) );
+}
+
+TEST( SceneTest, EmittersKnowTheirSamplingDensityPerArea )
+{
+    // The only emitter: every pick lands on it, so the density is one over its area.
+    auto scene                               = two_mesh_scene( );
+    scene.materials[ 0 ].emission_w_m2_sr_nm = constant_spectrum( 1.0F );
+    auto const packed                        = pack( scene );
+    auto       area                          = 0.0F;
+    for ( auto const& emitter : packed.emitters )
+    {
+        auto const p0 = glm::vec3( emitter.p0_cdf );
+        area += 0.5F
+              * glm::length(
+                    glm::cross(
+                        glm::vec3( emitter.p1_probability ) - p0,
+                        glm::vec3( emitter.p2_material ) - p0
+                    )
+              );
+    }
+    ASSERT_GT( area, 0.0F );
+    EXPECT_NEAR( packed.materials[ 0 ].emitter_density_per_m2, 1.0F / area, 1e-4F / area );
+    EXPECT_EQ( packed.materials[ 1 ].emitter_density_per_m2, 0.0F );
+}
+
+TEST( SceneTest, PacksLogarithmicGrids )
+{
+    auto sensor       = test_sensor( );
+    sensor.grid       = log_grid( 1000.0F, 4000.0F, band_sample_count );
+    sensor.cie_xyz    = false;
+    auto const packed = pack_scene( two_mesh_scene( ), sensor );
+    EXPECT_EQ( packed.lighting.grid_flags, logarithmic_grid_flag );
+    EXPECT_NEAR( packed.lighting.grid_step, 2.0F / 400.0F, 1e-7F );
+    EXPECT_EQ( packed.spectra.size( ) % band_sample_count, 0U );
+}
+
+TEST( SceneTest, PacksMaterialTemperatures )
+{
+    auto scene                         = two_mesh_scene( );
+    scene.materials[ 1 ].temperature_k = 310.0F;
+    EXPECT_EQ( pack( scene ).materials[ 1 ].temperature_k, 310.0F );
 }
 
 TEST( SceneTest, PacksMaterialsWithTheirSpectra )

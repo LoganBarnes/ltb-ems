@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 // standard
+#include <algorithm>
 #include <cmath>
 
 namespace ltb::ems
@@ -108,6 +109,29 @@ TEST( OpticsTest, MeasuredMetalsReflectLikeTheirColors )
     EXPECT_GT( reflectance( spectra->gold, 650.0F ), 0.9F );
     EXPECT_GT( reflectance( spectra->silver, 550.0F ), 0.95F );
     EXPECT_GT( reflectance( spectra->aluminum, 550.0F ), 0.9F );
+}
+
+TEST( OpticsTest, AiryPatternHas84PercentInItsCentralDisk )
+{
+    // The first dark ring is at x = 3.8317 (the first zero of J1), enclosing 83.8%.
+    EXPECT_NEAR( airy_encircled_energy( 3.8317 ), 0.838, 0.001 );
+    EXPECT_EQ( airy_encircled_energy( 0.0 ), 0.0 );
+
+    auto const table = airy_radius_table( );
+    ASSERT_EQ( table.size( ), 401U );
+    EXPECT_EQ( table.front( ), 0.0F );
+    EXPECT_TRUE( std::ranges::is_sorted( table ) );
+    // Entry i holds the radius enclosing i / 400 * 0.99 of the power. (Compared as
+    // energies: around the dark rings the energy hardly changes with the radius.)
+    for ( auto const index : { 50UZ, 200UZ, 339UZ, 380UZ } )
+    {
+        EXPECT_NEAR(
+            airy_encircled_energy( table[ index ] ),
+            static_cast< float64 >( index ) / 400.0 * 0.99,
+            1e-4
+        ) << index;
+    }
+    EXPECT_NEAR( airy_encircled_energy( table.back( ) ), 0.99, 1e-4 );
 }
 
 } // namespace

@@ -4,10 +4,7 @@
 #pragma once
 
 // project
-#include "ltb/ems/camera.hpp"
-#include "ltb/ems/material_data.hpp"
-#include "ltb/ems/scene.hpp"
-#include "ltb/ems/spectral_data.hpp"
+#include "ltb/ems/scene_description.hpp"
 
 // standard
 #include <filesystem>
@@ -18,39 +15,21 @@
 namespace ltb::ems
 {
 
-/// \brief A camera from the scene file.
-struct NamedView
-{
-    std::string name = { };
-    CameraView  view = { };
-
-    /// \brief The exposure that suits the view (the camera's `ems_exposure_ev100` extra), if
-    ///        it has one.
-    std::optional< float32 > exposure_ev100 = std::nullopt;
-};
-
-/// \brief A scene loaded from a file, with its cameras.
-struct LoadedScene
-{
-    Scene                    scene = { };
-    std::vector< NamedView > views = { };
-};
-
 /// \brief Loads a glTF scene (`.glb` or `.gltf`) authored as `tools/scene/build_scene.py`
 ///        describes:
 ///
-/// - Each material's `extras` name a library material (`ems_material`) and optionally its
-///   GGX roughness (`ems_roughness`), or make it an emitter (`ems_material: emitter`, with
-///   `ems_emitter_spectrum` one of fl2, fl11, d65, a, and `ems_luminance_cd_m2`).
+/// - Each material's `extras` name a library material (`ems_material`, or `emitter` for a
+///   black surface), and optionally its GGX roughness in visible light (`ems_roughness`),
+///   its temperature (`ems_temperature_k`, default 20 C), light it emits
+///   (`ems_emitter_spectrum` with `ems_luminance_cd_m2` for CIE lamps, or `ems_power_w`
+///   with `ems_tube_kv`, or `ems_frequency_mhz` and `ems_bandwidth_mhz`), and holes that
+///   make it a screen (`ems_mesh_opening_m`, `ems_mesh_open_fraction`,
+///   `ems_mesh_thickness_m`). See `SceneDescription`.
 /// - Every triangle primitive of every node becomes an instance (glTF's Y up becomes Z up).
-/// - A directional light is the sun, in ASTM G173 daylight; with none, there is only sky.
+/// - A directional light is the sun.
 /// - Perspective cameras become views, with the exposure in their `ems_exposure_ev100`
 ///   extra.
-auto load_gltf_scene(
-    std::filesystem::path const&       file,
-    StandardSpectra const&             spectra,
-    std::vector< MaterialData > const& library
-) -> utils::Result< LoadedScene >;
+auto load_gltf_scene( std::filesystem::path const& file ) -> utils::Result< SceneDescription >;
 
 /// \brief This project's first scene, `res/scenes/first_scene.glb`.
 auto first_scene_path( ) -> std::filesystem::path;

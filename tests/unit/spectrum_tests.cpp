@@ -94,5 +94,28 @@ TEST( SpectrumTest, IntegratesProductsWithTheTrapezoidRule )
     );
 }
 
+TEST( SpectrumTest, LogarithmicGridsHaveAConstantRatio )
+{
+    auto const grid = log_grid( 10.0F, 1000.0F, 401U );
+    EXPECT_TRUE( grid.logarithmic( ) );
+    EXPECT_FLOAT_EQ( grid.wavelength_nm( 0U ), 10.0F );
+    EXPECT_NEAR( grid.wavelength_nm( 200U ), 100.0F, 1e-3F );
+    EXPECT_NEAR( grid.last_nm( ), 1000.0F, 1e-2F );
+
+    auto const linear = linear_grid( 8000.0F, 14000.0F, 401U );
+    EXPECT_FALSE( linear.logarithmic( ) );
+    EXPECT_FLOAT_EQ( linear.step_nm, 15.0F );
+}
+
+TEST( SpectrumTest, ZeroOutsideEndsAtZero )
+{
+    auto const spectrum = zero_outside(
+        Spectrum{ .wavelengths_nm = { 500.0F, 600.0F }, .values = { 1.0F, 2.0F } }
+    );
+    EXPECT_EQ( evaluate( spectrum, 400.0F ), 0.0F );
+    EXPECT_EQ( evaluate( spectrum, 700.0F ), 0.0F );
+    EXPECT_FLOAT_EQ( evaluate( spectrum, 550.0F ), 1.5F );
+}
+
 } // namespace
 } // namespace ltb::ems

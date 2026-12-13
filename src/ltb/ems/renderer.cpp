@@ -31,6 +31,7 @@ enum Binding : uint32
     SpectraBinding      = 7U,
     LightingBinding     = 8U,
     EmittersBinding     = 9U,
+    SurroundingsBinding = 10U,
 };
 
 constexpr auto display_bytes_per_pixel = vk::DeviceSize{ 4U };
@@ -81,6 +82,7 @@ auto create_pipeline( vlk::objs::VulkanGpu const& gpu, vlk::RayTracingFunctions 
                 binding( SpectraBinding, eStorageBuffer, eRaygenKHR ),
                 binding( LightingBinding, eStorageBuffer, eRaygenKHR ),
                 binding( EmittersBinding, eStorageBuffer, eRaygenKHR ),
+                binding( SurroundingsBinding, eStorageImage, eRaygenKHR ),
             },
             .uniform_push_constants = {
                 vk::PushConstantRange{ }
@@ -196,6 +198,7 @@ struct RecordInitialLayouts
 {
     vk::Image accumulation;
     vk::Image display;
+    vk::Image surroundings;
 
     auto operator( )( vk::CommandBuffer const& commands ) const -> utils::Result< void >
     {
@@ -209,6 +212,7 @@ struct RecordInitialLayouts
             {
                 image_barrier( accumulation, vk::ImageLayout::eUndefined, { }, write ),
                 image_barrier( display, vk::ImageLayout::eUndefined, { }, write ),
+                image_barrier( surroundings, vk::ImageLayout::eUndefined, { }, write ),
             }
         );
         return utils::success( );
@@ -274,6 +278,50 @@ struct RecordReadBack
     }
 };
 
+/// \brief Copies the accumulation image into a host-visible buffer.
+struct RecordAccumulationReadBack
+{
+    glm::uvec2 size;
+    vk::Image  accumulation;
+    vk::Buffer buffer;
+
+    auto operator( )( vk::CommandBuffer const& commands ) const -> utils::Result< void >
+    {
+        commands.pipelineBarrier(
+            vk::PipelineStageFlagBits::eRayTracingShaderKHR,
+            vk::PipelineStageFlagBits::eTransfer,
+            { },
+            { },
+            { },
+            image_barrier(
+                accumulation,
+                Renderer::image_layout,
+                vk::AccessFlagBits::eShaderWrite,
+                vk::AccessFlagBits::eTransferRead
+            )
+        );
+        commands.copyImageToBuffer(
+            accumulation,
+            Renderer::image_layout,
+            buffer,
+            vk::BufferImageCopy{ }
+                .setImageSubresource( { vk::ImageAspectFlagBits::eColor, 0U, 0U, 1U } )
+                .setImageExtent( { size.x, size.y, 1U } )
+        );
+        commands.pipelineBarrier(
+            vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eHost,
+            { },
+            vk::MemoryBarrier{ }
+                .setSrcAccessMask( vk::AccessFlagBits::eTransferWrite )
+                .setDstAccessMask( vk::AccessFlagBits::eHostRead ),
+            { },
+            { }
+        );
+        return utils::success( );
+    }
+};
+
 } // namespace
 
 Renderer::Renderer( GpuScene scene, vlk::RayTracingPipeline pipeline, Targets targets )
@@ -284,16 +332,16 @@ Renderer::Renderer( GpuScene scene, vlk::RayTracingPipeline pipeline, Targets ta
 }
 
 auto Renderer::create(
-    vlk::objs::VulkanGpu const&   gpu,
-    vlk::CommandPool const&       command_pool,
-    vk::Queue const               queue,
-    Scene const&                  scene,
-    ColorMatchingFunctions const& cmfs,
-    glm::uvec2 const              size
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue,
+    Scene const&                scene,
+    Sensor const&               sensor,
+    glm::uvec2 const            size
 ) -> utils::Result< Renderer >
 {
     LTB_CHECK( auto const functions, vlk::RayTracingFunctions::create( gpu.device( ) ) );
-    LTB_CHECK( auto gpu_scene, GpuScene::create( gpu, command_pool, queue, scene, cmfs ) );
+    LTB_CHECK( auto gpu_scene, GpuScene::create( gpu, command_pool, queue, scene, sensor ) );
 
     LTB_CHECK( auto pipeline, create_pipeline( gpu, functions ) );
     write_scene_descriptors( gpu, pipeline, gpu_scene );
@@ -352,6 +400,12 @@ auto Renderer::record_trace( vk::CommandBuffer const& commands, RenderSettings c
                 image_layout,
                 eShaderRead | eTransferRead,
                 eShaderWrite
+            ),
+            image_barrier(
+                targets_.surroundings.image.image( ).get( ),
+                image_layout,
+                eShaderWrite,
+                eShaderRead | eShaderWrite
             ),
         }
     );
@@ -436,11 +490,11 @@ auto Renderer::render_and_read_pixels(
 
 auto Renderer::use_settings( RenderSettings const& settings ) -> void
 {
-    if ( settings != settings_ )
+    if ( !same_samples( settings, settings_ ) )
     {
-        settings_     = settings;
         sample_count_ = 0U;
     }
+    settings_ = settings;
 }
 
 auto Renderer::sample_count( ) const -> uint32
@@ -480,23 +534,35 @@ auto Renderer::create_targets(
     }
 
     using enum vk::ImageUsageFlagBits;
-    LTB_CHECK( auto accumulation, create_image( gpu, size, accumulation_format, eStorage ) );
+    LTB_CHECK(
+        auto accumulation,
+        create_image( gpu, size, accumulation_format, eStorage | eTransferSrc )
+    );
     LTB_CHECK(
         auto display,
         create_image( gpu, size, display_format, eStorage | eSampled | eTransferSrc )
+    );
+    LTB_CHECK(
+        auto surroundings,
+        create_image( gpu, size, accumulation_format, eStorage | eTransferSrc )
     );
 
     LTB_CHECK( run_commands(
         gpu,
         command_pool,
         queue,
-        RecordInitialLayouts{ accumulation.first.image( ).get( ), display.first.image( ).get( ) }
+        RecordInitialLayouts{
+            accumulation.first.image( ).get( ),
+            display.first.image( ).get( ),
+            surroundings.first.image( ).get( ),
+        }
     ) );
 
     return Targets{
         .size         = size,
         .accumulation = { std::move( accumulation.first ), std::move( accumulation.second ) },
         .display      = { std::move( display.first ), std::move( display.second ) },
+        .surroundings = { std::move( surroundings.first ), std::move( surroundings.second ) },
     };
 }
 
@@ -512,6 +578,9 @@ auto Renderer::use_targets(
     auto const display_info = vk::DescriptorImageInfo{ }
                                   .setImageView( targets.display.view.get( ) )
                                   .setImageLayout( image_layout );
+    auto const surroundings_info = vk::DescriptorImageInfo{ }
+                                       .setImageView( targets.surroundings.view.get( ) )
+                                       .setImageLayout( image_layout );
 
     auto const set = pipeline.descriptor_set( );
     gpu.device( ).get( ).updateDescriptorSets(
@@ -526,9 +595,68 @@ auto Renderer::use_targets(
                 .setDstBinding( DisplayBinding )
                 .setDescriptorType( vk::DescriptorType::eStorageImage )
                 .setImageInfo( display_info ),
+            vk::WriteDescriptorSet{ }
+                .setDstSet( set )
+                .setDstBinding( SurroundingsBinding )
+                .setDescriptorType( vk::DescriptorType::eStorageImage )
+                .setImageInfo( surroundings_info ),
         },
         { }
     );
+}
+
+auto Renderer::read_accumulation(
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue
+) const -> utils::Result< std::vector< glm::vec3 > >
+{
+    return read_averages( gpu, command_pool, queue, targets_.accumulation.image.image( ).get( ) );
+}
+
+auto Renderer::read_surroundings(
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue
+) const -> utils::Result< std::vector< glm::vec3 > >
+{
+    return read_averages( gpu, command_pool, queue, targets_.surroundings.image.image( ).get( ) );
+}
+
+auto Renderer::read_averages(
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue,
+    vk::Image const             image
+) const -> utils::Result< std::vector< glm::vec3 > >
+{
+    auto const pixel_count = size_t{ targets_.size.x } * targets_.size.y;
+    auto const byte_count  = vk::DeviceSize{ pixel_count * sizeof( glm::vec4 ) };
+    LTB_CHECK(
+        auto const buffer,
+        create_mapped_buffer( gpu, byte_count, vk::BufferUsageFlagBits::eTransferDst )
+    );
+    LTB_CHECK( run_commands(
+        gpu,
+        command_pool,
+        queue,
+        RecordAccumulationReadBack{
+            targets_.size,
+            image,
+            buffer.buffer( ).get( ),
+        }
+    ) );
+
+    // Each pixel holds the sum of its samples and, in alpha, how many there are.
+    auto sums = std::vector< glm::vec4 >( pixel_count );
+    std::memcpy( sums.data( ), buffer.mapped_data( ), byte_count );
+    auto averages = std::vector< glm::vec3 >( pixel_count );
+    for ( auto index = 0UZ; index < pixel_count; ++index )
+    {
+        auto const& sum   = sums[ index ];
+        averages[ index ] = sum.a > 0.0F ? glm::vec3( sum ) / sum.a : glm::vec3( 0.0F );
+    }
+    return averages;
 }
 
 } // namespace ltb::ems

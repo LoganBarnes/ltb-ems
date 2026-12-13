@@ -111,17 +111,17 @@ GpuScene::GpuScene(
 }
 
 auto GpuScene::create(
-    vlk::objs::VulkanGpu const&   gpu,
-    vlk::CommandPool const&       command_pool,
-    vk::Queue const               queue,
-    Scene const&                  scene,
-    ColorMatchingFunctions const& cmfs
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue,
+    Scene const&                scene,
+    Sensor const&               sensor
 ) -> utils::Result< GpuScene >
 {
     LTB_CHECK( validate_scene( scene ) );
     LTB_CHECK( auto const functions, vlk::RayTracingFunctions::create( gpu.device( ) ) );
 
-    auto const packed = pack_scene( scene, cmfs.x_bar, cmfs.y_bar, cmfs.z_bar );
+    auto const packed = pack_scene( scene, sensor );
     LTB_CHECK( auto buffer, create_scene_buffer( gpu, packed ) );
 
     auto const  address     = vlk::buffer_device_address( gpu.device( ), buffer.buffer( ) );

@@ -2,7 +2,9 @@
 # density_kg_m3: 1920
 # composition: NIST Table 2, 'Bone, Cortical (ICRU-44)' (H 0.0340, C 0.1550, N 0.0420, O 0.4350, Na 0.0010, Mg 0.0020, P 0.1030, S 0.0030, Ca 0.2250)
 # refractiveindex_commit: e6d15e3
+# unknown_band: ultraviolet: inside the body, never seen in the optical bands
 # unknown_band: visible: inside the body, never seen in the optical bands
+# unknown_band: near infrared: inside the body, never seen in the optical bands
 # unknown_band: thermal infrared: inside the body, so it doesn't emit to the outside
 # source 0 (interpolated): No data: interpolated in log wavelength between the neighboring sources
 # source 1 (model): Mixture rule over elemental attenuation, J. H. Hubbell and S. M. Seltzer, Tables of X-Ray Mass Attenuation Coefficients and Mass Energy-Absorption Coefficients, NIST Standard Reference Database 126 (1996); n from B. L. Henke, E. M. Gullikson and J. C. Davis, X-ray interactions: photoabsorption, scattering, transmission, and reflection at E = 50-30000 eV, Z = 1-92, At. Data Nucl. Data Tables 54, 181-342 (1993), updated tables from CXRO (henke.lbl.gov). Composition: NIST Table 2, 'Bone, Cortical (ICRU-44)' (H 0.0340, C 0.1550, N 0.0420, O 0.4350, Na 0.0010, Mg 0.0020, P 0.1030, S 0.0030, Ca 0.2250)

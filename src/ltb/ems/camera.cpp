@@ -105,7 +105,17 @@ auto make_trace_constants(
         .view_mode      = static_cast< uint32 >( settings.mode ),
         .sample_index   = sample_index,
         .exposure_scale = exposure_scale( settings.exposure_ev100 ),
+        .aperture_m     = settings.aperture_m,
+        .black_level    = glm::vec4( settings.black_level, 0.0F ),
     };
+}
+
+auto same_samples( RenderSettings const& a, RenderSettings const& b ) -> bool
+{
+    auto b_at_a_exposure           = b;
+    b_at_a_exposure.exposure_ev100 = a.exposure_ev100;
+    b_at_a_exposure.black_level    = a.black_level;
+    return a == b_at_a_exposure;
 }
 
 auto exposure_scale( float32 const exposure_ev100 ) -> float32

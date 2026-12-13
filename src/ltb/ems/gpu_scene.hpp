@@ -38,15 +38,15 @@ public:
         RangeCount,
     };
 
-    /// \brief Uploads `scene` (which must pass `validate_scene`) with the color matching
-    ///        functions that turn its light into color, and builds its acceleration structures
+    /// \brief Uploads `scene` (which must pass `validate_scene`) with the sensor that turns
+    ///        its light into the displayed channels, and builds its acceleration structures
     ///        on `queue`. `gpu` must have been created with `vlk::enable_ray_tracing`.
     static auto create(
-        vlk::objs::VulkanGpu const&   gpu,
-        vlk::CommandPool const&       command_pool,
-        vk::Queue                     queue,
-        Scene const&                  scene,
-        ColorMatchingFunctions const& cmfs
+        vlk::objs::VulkanGpu const& gpu,
+        vlk::CommandPool const&     command_pool,
+        vk::Queue                   queue,
+        Scene const&                scene,
+        Sensor const&               sensor
     ) -> utils::Result< GpuScene >;
 
     [[nodiscard( "Const getter" )]]

@@ -12,10 +12,11 @@ uint random_seed(uvec2 pixel, uint sample_index) {
     return pcg_hash(pixel.x + pcg_hash(pixel.y + pcg_hash(sample_index)));
 }
 
-// A random number in [0, 1).
+// A random number in [0, 1). Only the top 24 bits are used: a float holds them exactly, so
+// the result never rounds up to 1.
 float random_float(inout uint state) {
     state = pcg_hash(state);
-    return float(state) / 4294967296.0;
+    return float(state >> 8u) / 16777216.0;
 }
 
 vec2 random_vec2(inout uint state) {

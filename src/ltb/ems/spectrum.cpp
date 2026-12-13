@@ -50,6 +50,43 @@ auto constant_spectrum( float32 const value ) -> Spectrum
     return { .wavelengths_nm = { 0.0F }, .values = { value } };
 }
 
+auto zero_outside( Spectrum spectrum ) -> Spectrum
+{
+    if ( spectrum.wavelengths_nm.empty( ) )
+    {
+        return spectrum;
+    }
+    // Just outside each end, by a relative amount small enough not to change the table.
+    constexpr auto margin = 1e-4F;
+    spectrum.wavelengths_nm.insert(
+        spectrum.wavelengths_nm.begin( ),
+        spectrum.wavelengths_nm.front( ) * ( 1.0F - margin )
+    );
+    spectrum.values.insert( spectrum.values.begin( ), 0.0F );
+    spectrum.wavelengths_nm.push_back( spectrum.wavelengths_nm.back( ) * ( 1.0F + margin ) );
+    spectrum.values.push_back( 0.0F );
+    return spectrum;
+}
+
+auto linear_grid( float32 const first_nm, float32 const last_nm, uint32 const count )
+    -> SpectralGrid
+{
+    return {
+        .first_nm = first_nm,
+        .step_nm  = ( last_nm - first_nm ) / static_cast< float32 >( count - 1U ),
+        .count    = count,
+    };
+}
+
+auto log_grid( float32 const first_nm, float32 const last_nm, uint32 const count ) -> SpectralGrid
+{
+    return {
+        .first_nm  = first_nm,
+        .count     = count,
+        .log2_step = std::log2( last_nm / first_nm ) / static_cast< float32 >( count - 1U ),
+    };
+}
+
 auto scaled( Spectrum spectrum, float32 const factor ) -> Spectrum
 {
     std::ranges::for_each( spectrum.values, MultiplyBy{ factor } );
@@ -119,16 +156,19 @@ auto integrate_product( Spectrum const& a, Spectrum const& b, SpectralGrid const
     auto const products
         = std::views::zip_transform( std::multiplies{ }, sample( a, grid ), sample( b, grid ) )
         | std::ranges::to< std::vector >( );
-    if ( products.size( ) < 2UZ )
-    {
-        return 0.0F;
-    }
 
-    // Trapezoid rule: every interior sample counts fully, the two ends by half.
-    auto const sum = std::ranges::fold_left( products, 0.0, std::plus{ } );
-    return static_cast< float32 >(
-        ( sum - ( 0.5 * ( products.front( ) + products.back( ) ) ) ) * grid.step_nm
-    );
+    // Trapezoid rule, with each interval's own width (log grids are uneven).
+    auto sum = 0.0;
+    for ( auto index = 1U; index < products.size( ); ++index )
+    {
+        auto const width = static_cast< float64 >( grid.wavelength_nm( index ) )
+                         - static_cast< float64 >( grid.wavelength_nm( index - 1U ) );
+        sum += 0.5
+             * ( static_cast< float64 >( products[ index - 1U ] )
+                 + static_cast< float64 >( products[ index ] ) )
+             * width;
+    }
+    return static_cast< float32 >( sum );
 }
 
 } // namespace ltb::ems

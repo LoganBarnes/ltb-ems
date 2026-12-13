@@ -8,8 +8,17 @@ hand-edited .blend instead, run `uv run python build_scene.py --export-only`.
 Conventions the loader (`src/ltb/ems/gltf_scene.cpp`) relies on:
 - Meters, Z up in Blender (the exporter converts to glTF's Y up).
 - Every material has a custom property `ems_material`: a material id from `res/materials`, or
-  `emitter`. Optional: `ems_roughness` (GGX alpha, metals and glass), and for emitters
-  `ems_emitter_spectrum` (`fl2`, `fl11`, `d65` or `a`) and `ems_luminance_cd_m2`.
+  `emitter` (a black surface). Optional:
+  - `ems_roughness`: GGX alpha in visible light (metals and glass; smoother at long
+    wavelengths).
+  - `ems_temperature_k`: what it glows at (default 293.15 K, room temperature).
+  - Emitters: `ems_emitter_spectrum`, one of `fl2`, `fl11`, `d65` or `a` (CIE lamps, visible
+    light only, with `ems_luminance_cd_m2`); `xray_tube` (`ems_power_w` of X-rays,
+    `ems_tube_kv`); `magnetron` or `fm` (`ems_power_w`, `ems_frequency_mhz`,
+    `ems_bandwidth_mhz`). Powered emitters radiate their power evenly from their surface.
+  - Perforated metal (a microwave door's screen): `ems_mesh_opening_m`,
+    `ems_mesh_open_fraction` and `ems_mesh_thickness_m`. Wavelengths below twice the opening
+    pass through the holes; longer ones see solid metal.
 - Meshes are closed, with outward normals (the renderer tells entering from leaving by them).
 - A sun light sets the sun's direction; cameras are the starting views.
 
@@ -44,8 +53,13 @@ def reset():
 MATERIALS = {}
 
 
-def material(name, ems_material, color, roughness=None, emitter_spectrum=None, luminance=None):
-    """A Blender material tagged with the library material the renderer uses."""
+def material(name, ems_material, color, roughness=None, temperature=None, emitter=None, mesh=None):
+    """A Blender material tagged with the library material the renderer uses.
+
+    `emitter` is a dict of the emitter's properties without the `ems_` prefix (for example
+    `{"emitter_spectrum": "fl11", "luminance_cd_m2": 6000.0}`); `mesh` is (opening in m, open
+    fraction, thickness in m).
+    """
     if name in MATERIALS:
         return MATERIALS[name]
     result = bpy.data.materials.new(name)
@@ -53,9 +67,12 @@ def material(name, ems_material, color, roughness=None, emitter_spectrum=None, l
     result["ems_material"] = ems_material
     if roughness is not None:
         result["ems_roughness"] = roughness
-    if emitter_spectrum is not None:
-        result["ems_emitter_spectrum"] = emitter_spectrum
-        result["ems_luminance_cd_m2"] = luminance
+    if temperature is not None:
+        result["ems_temperature_k"] = temperature
+    for key, value in (emitter or {}).items():
+        result[f"ems_{key}"] = value
+    if mesh is not None:
+        result["ems_mesh_opening_m"], result["ems_mesh_open_fraction"], result["ems_mesh_thickness_m"] = mesh
     MATERIALS[name] = result
     return result
 
@@ -185,7 +202,6 @@ def build():
     drywall = material("drywall", "drywall", (0.85, 0.85, 0.82))
     vinyl = material("vinyl floor", "vinyl_tile", (0.8, 0.8, 0.78))
     glass = material("window glass", "window_glass", (0.7, 0.8, 0.8), roughness=0.0)
-    water = material("water", "water", (0.6, 0.7, 0.9), roughness=0.0)
     aluminum = material("brushed aluminum", "aluminum", (0.8, 0.8, 0.82), roughness=0.25)
     steel = material("steel", "steel", (0.55, 0.55, 0.58), roughness=0.35)
     painted_steel = material("microwave steel", "steel", (0.6, 0.6, 0.62), roughness=0.15)
@@ -194,11 +210,24 @@ def build():
     wood = material("pine", "wood", (0.7, 0.55, 0.35))
     cotton = material("cotton", "cotton", (0.9, 0.9, 0.88))
     plastic = material("plastic", "polyethylene", (0.9, 0.9, 0.9))
-    skin = material("skin", "skin", (0.85, 0.65, 0.55))
-    muscle = material("muscle", "muscle", (0.6, 0.2, 0.2))
-    bone = material("bone", "bone", (0.9, 0.9, 0.8))
-    hospital_light = material("hospital lamp", "emitter", (1.0, 1.0, 1.0), emitter_spectrum="fl11", luminance=6000.0)
-    break_light = material("break room lamp", "emitter", (1.0, 1.0, 0.95), emitter_spectrum="fl2", luminance=6000.0)
+    # Temperatures: skin is ~34 C, the body inside 37 C; lamp diffusers run warm (~40 C);
+    # the water was just heated; sunlit pavement is ~37 C.
+    hot_water = material("hot water", "water", (0.6, 0.7, 0.9), roughness=0.0, temperature=330.0)
+    sunlit_concrete = material("sunlit concrete", "concrete", (0.55, 0.55, 0.5), temperature=310.0)
+    skin = material("skin", "skin", (0.85, 0.65, 0.55), temperature=307.0)
+    muscle = material("muscle", "muscle", (0.6, 0.2, 0.2), temperature=310.0)
+    bone = material("bone", "bone", (0.9, 0.9, 0.8), temperature=310.0)
+    lamp_temperature = 313.0
+    hospital_light = material("hospital lamp", "emitter", (1.0, 1.0, 1.0), temperature=lamp_temperature, emitter={"emitter_spectrum": "fl11", "luminance_cd_m2": 6000.0})
+    break_light = material("break room lamp", "emitter", (1.0, 1.0, 0.95), temperature=lamp_temperature, emitter={"emitter_spectrum": "fl2", "luminance_cd_m2": 6000.0})
+    # Sources outside visible light. The X-ray tube's exit window gives 5 W of X-rays at
+    # 80 kV (a radiography tube at ~1% efficiency); the magnetron 800 W at 2.45 GHz; the FM
+    # transmitter 50 kW at 98.1 MHz (a large commercial station).
+    xray_window = material("x-ray window", "emitter", (0.1, 0.1, 0.1), emitter={"emitter_spectrum": "xray_tube", "power_w": 5.0, "tube_kv": 80.0})
+    magnetron = material("magnetron antenna", "emitter", (0.2, 0.2, 0.2), temperature=330.0, emitter={"emitter_spectrum": "magnetron", "power_w": 800.0, "frequency_mhz": 2450.0, "bandwidth_mhz": 10.0})
+    fm_antenna = material("fm antenna", "emitter", (0.3, 0.3, 0.3), emitter={"emitter_spectrum": "fm", "power_w": 50000.0, "frequency_mhz": 98.1, "bandwidth_mhz": 0.2})
+    # A microwave oven's door screen: 2 mm holes, 70% open, in 1 mm steel.
+    door_screen = material("microwave door screen", "steel", (0.3, 0.3, 0.32), roughness=0.3, mesh=(0.002, 0.7, 0.001))
 
     building = collection("Building")
     hospital = collection("Hospital room")
@@ -238,10 +267,16 @@ def build():
         ("right", (high - frame, -t, z_low + frame), (high, 0.0, z_high - frame)),
     ]:
         box(f"window frame {name}", aluminum, building, lo, hi)
-    # The partition between the rooms (drywall, with a door), lead-lined on the hospital
-    # side behind the X-ray machine.
+    # The partition between the rooms (two drywall boards on studs, with a door), lead-lined
+    # on the hospital side behind the X-ray machine.
     door = (1.5, 2.5, 0.0, 2.1)
-    wall_with_opening("partition", drywall, building, "y", 5.0 - PARTITION / 2, 5.0 + PARTITION / 2, 0.0, DEPTH, door)
+    west, east = 5.0 - PARTITION / 2, 5.0 + PARTITION / 2
+    wall_with_opening("partition west board", drywall, building, "y", west, west + board, 0.0, DEPTH, door)
+    wall_with_opening("partition east board", drywall, building, "y", east - board, east, 0.0, DEPTH, door)
+    door_low, door_high, _, door_top = door
+    box("door jamb south", wood, building, (west + board, door_low - 0.02, 0.0), (east - board, door_low, door_top + 0.02))
+    box("door jamb north", wood, building, (west + board, door_high, 0.0), (east - board, door_high + 0.02, door_top + 0.02))
+    box("door header", wood, building, (west + board, door_low, door_top), (east - board, door_high, door_top + 0.02))
     box("lead lining", lead, hospital, (5.0 - PARTITION / 2 - 0.004, 2.6, 0.0), (5.0 - PARTITION / 2 - 0.001, DEPTH, 2.1))
 
     # Ceiling lamps: emissive diffusers just below the ceiling.
@@ -253,7 +288,13 @@ def build():
     bed_x, bed_y = 2.6, 2.6
     for index, (dx, dy) in enumerate([(-0.95, -0.4), (0.95, -0.4), (-0.95, 0.4), (0.95, 0.4)]):
         box(f"bed leg {index}", steel, hospital, (bed_x + dx - 0.03, bed_y + dy - 0.03, 0.0), (bed_x + dx + 0.03, bed_y + dy + 0.03, 0.5))
-    box("bed frame", steel, hospital, (bed_x - 1.0, bed_y - 0.45, 0.5), (bed_x + 1.0, bed_y + 0.45, 0.56))
+    # The frame is rails around a plastic board, so X-rays reach the detector under it.
+    rail = 0.05
+    box("bed rail south", steel, hospital, (bed_x - 1.0, bed_y - 0.45, 0.5), (bed_x + 1.0, bed_y - 0.45 + rail, 0.56))
+    box("bed rail north", steel, hospital, (bed_x - 1.0, bed_y + 0.45 - rail, 0.5), (bed_x + 1.0, bed_y + 0.45, 0.56))
+    box("bed rail west", steel, hospital, (bed_x - 1.0, bed_y - 0.45 + rail, 0.5), (bed_x - 1.0 + rail, bed_y + 0.45 - rail, 0.56))
+    box("bed rail east", steel, hospital, (bed_x + 1.0 - rail, bed_y - 0.45 + rail, 0.5), (bed_x + 1.0, bed_y + 0.45 - rail, 0.56))
+    box("bed board", plastic, hospital, (bed_x - 1.0 + rail, bed_y - 0.45 + rail, 0.545), (bed_x + 1.0 - rail, bed_y + 0.45 - rail, 0.56))
     box("mattress", cotton, hospital, (bed_x - 0.98, bed_y - 0.43, 0.56), (bed_x + 0.98, bed_y + 0.43, 0.72))
     box("pillow", cotton, hospital, (bed_x - 0.95, bed_y - 0.25, 0.72), (bed_x - 0.65, bed_y + 0.25, 0.8))
     # The patient lies along x, head west. Skin outside; muscle and bone inside it.
@@ -283,23 +324,46 @@ def build():
     box("x-ray tube housing", steel, hospital, (bed_x - 0.45, bed_y - 0.15, 1.35), (bed_x - 0.05, bed_y + 0.15, 1.6))
     box("x-ray tube shielding", lead, hospital, (bed_x - 0.43, bed_y - 0.13, 1.37), (bed_x - 0.07, bed_y + 0.13, 1.58))
     box("x-ray anode", copper, hospital, (bed_x - 0.3, bed_y - 0.03, 1.4), (bed_x - 0.2, bed_y + 0.03, 1.46))
-    box("x-ray detector", aluminum, hospital, (bed_x - 0.5, bed_y - 0.25, 0.42), (bed_x + 0.1, bed_y + 0.25, 0.46))
+    box("x-ray window", xray_window, hospital, (bed_x - 0.43, bed_y - 0.13, 1.344), (bed_x - 0.07, bed_y + 0.13, 1.349))
+    box("x-ray detector", aluminum, hospital, (bed_x - 0.5, bed_y - 0.25, 0.5), (bed_x + 0.1, bed_y + 0.25, 0.51))
 
     # Break room: a counter with a broken microwave and a glass of water, and a table.
     box("counter cabinet", wood, break_room, (5.3, 3.3, 0.0), (8.8, DEPTH, 0.88))
     box("counter top", plastic, break_room, (5.3, 3.25, 0.88), (8.8, DEPTH, 0.92))
-    mw_lo, mw_hi = (6.0, 3.45, 0.92), (6.5, 3.85, 1.22)
-    box("microwave body", painted_steel, break_room, (mw_lo[0], mw_lo[1] + 0.02, mw_lo[2]), mw_hi)
-    box("microwave door frame", painted_steel, break_room, (mw_lo[0], mw_lo[1], mw_lo[2] + 0.02), (mw_lo[0] + 0.1, mw_lo[1] + 0.02, mw_hi[2] - 0.02))
-    box("microwave door window", glass, break_room, (mw_lo[0] + 0.1, mw_lo[1], mw_lo[2] + 0.04), (mw_hi[0] - 0.12, mw_lo[1] + 0.006, mw_hi[2] - 0.04))
-    box("microwave controls", plastic, break_room, (mw_hi[0] - 0.11, mw_lo[1], mw_lo[2] + 0.02), (mw_hi[0] - 0.01, mw_lo[1] + 0.02, mw_hi[2] - 0.02))
-    mug("glass", glass, water, break_room, (6.8, 3.6, 0.92))
+    # The microwave: a steel box (2 mm walls) with the cooking cavity on the left and the
+    # electronics behind the controls on the right. The magnetron's antenna sticks into the
+    # cavity. The door is a glass window over a perforated screen, whose top right corner is
+    # broken off: 8 cm across, wider than half of 12 cm, so microwaves leak out.
+    x0, y0, z0 = 6.0, 3.45, 0.92
+    x1, y1, z1 = 6.5, 3.85, 1.22
+    w = 0.002
+    front = y0 + 0.02  # The door is in front of the box.
+    divider = x1 - 0.12
+    box("microwave bottom", painted_steel, break_room, (x0, front, z0), (x1, y1, z0 + w))
+    box("microwave top", painted_steel, break_room, (x0, front, z1 - w), (x1, y1, z1))
+    box("microwave back", painted_steel, break_room, (x0, y1 - w, z0 + w), (x1, y1, z1 - w))
+    box("microwave left", painted_steel, break_room, (x0, front, z0 + w), (x0 + w, y1 - w, z1 - w))
+    box("microwave right", painted_steel, break_room, (x1 - w, front, z0 + w), (x1, y1 - w, z1 - w))
+    box("microwave divider", painted_steel, break_room, (divider - w, front, z0 + w), (divider, y1 - w, z1 - w))
+    box("magnetron antenna", magnetron, break_room, (divider - w - 0.02, 3.62, 1.14), (divider - w, 3.66, 1.18))
+    edge = 0.03
+    win_x0, win_x1, win_z0, win_z1 = x0 + edge, divider - edge, z0 + edge, z1 - edge
+    box("microwave door left", painted_steel, break_room, (x0, y0, z0), (win_x0, front, z1))
+    box("microwave door right", painted_steel, break_room, (win_x1, y0, z0), (divider, front, z1))
+    box("microwave door bottom", painted_steel, break_room, (win_x0, y0, z0), (win_x1, front, win_z0))
+    box("microwave door top", painted_steel, break_room, (win_x0, y0, win_z1), (win_x1, front, z1))
+    box("microwave door window", glass, break_room, (win_x0, y0, win_z0), (win_x1, y0 + 0.006, win_z1))
+    hole = 0.08
+    box("microwave door screen", door_screen, break_room, (win_x0, front - 0.004, win_z0), (win_x1 - hole, front, win_z1))
+    box("microwave door screen corner", door_screen, break_room, (win_x1 - hole, front - 0.004, win_z0), (win_x1, front, win_z1 - hole))
+    box("microwave controls", plastic, break_room, (divider, y0, z0), (x1, front, z1))
+    mug("glass", glass, hot_water, break_room, (6.8, 3.6, 0.92))
     box("table top", wood, break_room, (6.3, 1.0, 0.72), (7.5, 1.8, 0.76))
     for index, (x, y) in enumerate([(6.35, 1.05), (7.45, 1.05), (6.35, 1.75), (7.45, 1.75)]):
         box(f"table leg {index}", steel, break_room, (x - 0.02, y - 0.02, 0.0), (x + 0.02, y + 0.02, 0.72))
 
     # Outside: a paved ground and an FM tower 150 m south.
-    box("ground", concrete, outside, (-300.0, -300.0, -0.5), (300.0, 300.0, -0.3))
+    box("ground", sunlit_concrete, outside, (-300.0, -300.0, -0.5), (300.0, 300.0, -0.3))
     tower_x, tower_y, tower_height, base_half = 30.0, -150.0, 60.0, 3.0
     corners = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
     levels = 8
@@ -312,7 +376,8 @@ def build():
             nx, ny = corners[(index + 1) % 4]
             strut(f"tower leg {level} {index}", steel, outside, (tower_x + cx * h0, tower_y + cy * h0, z0), (tower_x + cx * h1, tower_y + cy * h1, z1), 0.08)
             strut(f"tower brace {level} {index}", steel, outside, (tower_x + cx * h0, tower_y + cy * h0, z0), (tower_x + nx * h1, tower_y + ny * h1, z1), 0.04)
-    strut("tower antenna", steel, outside, (tower_x, tower_y, tower_height), (tower_x, tower_y, tower_height + 8.0), 0.1)
+    strut("tower mast", steel, outside, (tower_x, tower_y, tower_height), (tower_x, tower_y, tower_height + 3.0), 0.1)
+    box("fm antenna", fm_antenna, outside, (tower_x - 0.15, tower_y - 0.15, tower_height + 3.0), (tower_x + 0.15, tower_y + 0.15, tower_height + 8.0))
 
     # The sun: low in the south-east, so it shines through the window onto the floor.
     sun_data = bpy.data.lights.new("Sun", type="SUN")
@@ -341,6 +406,12 @@ def build():
     camera("Hospital room", (0.4, 0.4, 1.8), (3.0, 3.0, 0.8), 60.0, 9.5)
     camera("Window view", (7.2, 1.5, 1.5), (30.0, -150.0, 25.0), 40.0, 14.5)
     camera("Counter", (6.9, 1.6, 1.5), (6.7, 3.6, 0.95), 50.0, 11.0)
+    # For the other bands: looking up from the detector through the patient at the X-ray
+    # tube (a radiograph); at the tube from the break room, through the partition; and at the
+    # microwave's door.
+    camera("Detector view", (bed_x - 0.25, bed_y, 0.52), (bed_x - 0.2, bed_y, 1.35), 40.0, 6.0)
+    camera("Through the wall", (7.0, 0.3, 0.4), (bed_x - 0.25, bed_y, 1.3), 30.0, 10.0)
+    camera("Microwave", (6.3, 2.7, 1.15), (6.22, y0, 1.07), 45.0, 10.5)
 
 
 def export():

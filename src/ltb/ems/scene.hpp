@@ -4,6 +4,7 @@
 #pragma once
 
 // project
+#include "ltb/ems/band.hpp"
 #include "ltb/ems/spectrum.hpp"
 #include "ltb/utils/result.hpp"
 #include "ltb/utils/types.hpp"
@@ -62,6 +63,13 @@ struct Material
     /// \brief Conductor and dielectric: GGX microfacet roughness alpha (0 is smooth, 1 is
     ///        very rough).
     float32 roughness = 0.0F;
+
+    /// \brief The temperature it glows at (thermal emission), K; 0 for none. By Kirchhoff's
+    ///        law a surface emits a blackbody's radiance times its emissivity, 1 minus its
+    ///        reflectance: 1 - albedo for diffuse surfaces, 1 - Fresnel reflectance for
+    ///        conductors. A dielectric's inside emits 1 - exp(-absorption * distance) of a
+    ///        blackbody's radiance along each ray through it.
+    float32 temperature_k = 0.0F;
 };
 
 /// \brief A light source so far away that its rays are parallel.
@@ -142,9 +150,25 @@ struct MaterialRecord
 
     float32 roughness = 0.0F;
     uint32  flags     = 0U;
+
+    float32 temperature_k = 0.0F;
+
+    /// \brief For emitters, the probability per square meter of `PackedScene::emitters`
+    ///        picking a point on one of its triangles (picks are proportional to area times
+    ///        signal, so it is the same everywhere on the material); 0 for other materials.
+    float32 emitter_density_per_m2 = 0.0F;
+    uint32  padding1               = 0U;
+    uint32  padding2               = 0U;
 };
 
-static_assert( sizeof( MaterialRecord ) == 32U, "Must match MaterialRecord in scene.glsl" );
+static_assert( sizeof( MaterialRecord ) == 48U, "Must match MaterialRecord in scene.glsl" );
+
+/// \brief `LightingRecord::grid_flags`: the band's wavelengths are spaced logarithmically.
+inline constexpr auto logarithmic_grid_flag = 1U;
+
+/// \brief `LightingRecord::grid_flags`: the sensor channels are CIE XYZ (shown through the
+///        XYZ to sRGB matrix), not false color.
+inline constexpr auto cie_xyz_flag = 2U;
 
 /// \brief The lighting as the shaders read it. Matches `LightingRecord` in `scene.glsl`.
 struct LightingRecord
@@ -160,9 +184,18 @@ struct LightingRecord
     /// \brief How many emitting triangles there are to sample (`PackedScene::emitters`).
     uint32 emitter_count = 0U;
     uint32 padding       = 0U;
+
+    /// \brief The band's wavelengths (`Sensor::grid`): the first, and the step (nm, or the
+    ///        log2 of the ratio for logarithmic grids).
+    float32 grid_first_nm = 0.0F;
+    float32 grid_step     = 0.0F;
+    uint32  grid_flags    = 0U;
+
+    /// \brief `Sensor::display_scale`.
+    float32 display_scale = 1.0F;
 };
 
-static_assert( sizeof( LightingRecord ) == 32U, "Must match LightingRecord in scene.glsl" );
+static_assert( sizeof( LightingRecord ) == 48U, "Must match LightingRecord in scene.glsl" );
 
 /// \brief An emitting triangle in world space, for sampling lights directly. Matches
 ///        `EmitterRecord` in `scene.glsl`. Triangles are picked with probability proportional
@@ -177,20 +210,26 @@ struct EmitterRecord
 
 static_assert( sizeof( EmitterRecord ) == 48U, "Must match EmitterRecord in scene.glsl" );
 
-/// \brief The order of the spectra every packed scene starts with. Must match `spectra.glsl`.
+/// \brief The order of the tables every packed scene starts with. Must match `spectra.glsl`.
 enum PackedSpectrum : uint32
 {
-    XBarSpectrum,
-    YBarSpectrum,
-    ZBarSpectrum,
+    /// \brief The sensor's response curves (`Sensor::channels`).
+    Channel0Spectrum,
+    Channel1Spectrum,
+    Channel2Spectrum,
     SkySpectrum,
     SunSpectrum,
+    /// \brief Not a spectrum: the cumulative probability of picking each grid interval for
+    ///        hero wavelengths (0 at the first wavelength, 1 at the last).
+    WavelengthCdfTable,
+    /// \brief Not a spectrum: `airy_radius_table`, for sampling diffraction.
+    AiryRadiusTable,
     FirstMaterialSpectrum,
 };
 
 /// \brief Every mesh's vertices and indices in one array each (indices stay relative to
 ///        their mesh), a record for each instance and material, the lighting, and every
-///        spectrum sampled on `visible_grid` one after another.
+///        spectrum sampled on the sensor's grid one after another.
 struct PackedScene
 {
     std::vector< glm::vec3 >      positions = { };
@@ -203,19 +242,22 @@ struct PackedScene
     /// \brief Every emitting triangle (at least one record, so the buffer isn't empty).
     std::vector< EmitterRecord > emitters = { };
 
-    /// \brief `visible_grid.count` values per spectrum, in `PackedSpectrum` order, then each
+    /// \brief `band_sample_count` values per spectrum, in `PackedSpectrum` order, then each
     ///        material's spectra.
     std::vector< float32 > spectra = { };
 };
 
-/// \brief Packs a scene that `validate_scene` accepted, with the color matching functions
-///        `x_bar`, `y_bar` and `z_bar` that turn its light into color.
+/// \brief Packs a scene that `validate_scene` accepted for `sensor`, which turns its light
+///        into the channels the display shows. Hero wavelengths are picked in proportion to a
+///        mix of the sensor's response, the spectra of the lights (emitters, sun and sky)
+///        and an even spread, so narrow lines (a transmitter) are found as often as broad
+///        ones.
 [[nodiscard( "Const computation" )]]
-auto pack_scene(
-    Scene const&    scene,
-    Spectrum const& x_bar,
-    Spectrum const& y_bar,
-    Spectrum const& z_bar
-) -> PackedScene;
+auto pack_scene( Scene const& scene, Sensor const& sensor ) -> PackedScene;
+
+/// \brief The total area of every triangle of every instance with `material`, in world
+///        space, m^2.
+[[nodiscard( "Const computation" )]]
+auto surface_area_m2( Scene const& scene, uint32 material ) -> float32;
 
 } // namespace ltb::ems

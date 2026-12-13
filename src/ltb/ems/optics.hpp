@@ -54,4 +54,21 @@ auto fresnel_dielectric( float32 cos_incident, float32 eta_outside, float32 eta_
 [[nodiscard( "Const computation" )]]
 auto fresnel_conductor( float32 cos_incident, float32 n, float32 k ) -> float32;
 
+/// \brief The fraction of an Airy pattern's power (diffraction by a circular aperture of
+///        diameter D) within x = pi D sin(theta) / lambda of its center:
+///        1 - J0(x)^2 - J1(x)^2 (Lord Rayleigh, Phil. Mag. 11, 214 (1881); Born and Wolf,
+///        Principles of Optics, 8.5.2).
+[[nodiscard( "Const computation" )]]
+auto airy_encircled_energy( float64 x ) -> float64;
+
+/// \brief The encircled energy `airy_radius_table` stops at. Beyond it the shaders use the
+///        asymptote 1 - 2 / (pi x). Must match `scene.rgen`.
+inline constexpr auto airy_table_max_energy = 0.99F;
+
+/// \brief For sampling diffraction: the x (see `airy_encircled_energy`) within which the
+///        Airy pattern holds each of 401 evenly spaced fractions of its power, from 0 to
+///        `airy_table_max_energy`.
+[[nodiscard( "Const computation" )]]
+auto airy_radius_table( ) -> std::vector< float32 >;
+
 } // namespace ltb::ems

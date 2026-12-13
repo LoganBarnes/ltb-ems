@@ -4,9 +4,7 @@
 #include "ltb/ems/gltf_scene.hpp"
 
 // project
-#include "ltb/ems/lighting.hpp"
 #include "ltb/ems/ltb_ems_config.hpp"
-#include "ltb/ems/visible_material.hpp"
 
 // external
 #define CGLTF_IMPLEMENTATION
@@ -57,36 +55,67 @@ auto name_of( char const* const name, std::string_view const fallback ) -> std::
     return name != nullptr ? std::string{ name } : std::string{ fallback };
 }
 
-auto emitter_spectrum( StandardSpectra const& spectra, std::string_view const name )
-    -> utils::Result< Spectrum >
+/// \brief A number from `extras`, if it has one.
+auto number( nlohmann::json const& extras, char const* const key ) -> std::optional< float32 >
 {
-    if ( name == "fl2" )
+    if ( extras.contains( key ) && extras[ key ].is_number( ) )
     {
-        return spectra.illuminant_fl2;
+        return extras[ key ].get< float32 >( );
     }
-    if ( name == "fl11" )
-    {
-        return spectra.illuminant_fl11;
-    }
-    if ( name == "d65" )
-    {
-        return spectra.illuminant_d65;
-    }
-    if ( name == "a" )
-    {
-        return spectra.illuminant_a;
-    }
-    return LTB_MAKE_UNEXPECTED_ERROR(
-        "Unknown emitter spectrum '{}' (use fl2, fl11, d65 or a)",
-        name
-    );
+    return std::nullopt;
 }
 
-auto convert_material(
-    cgltf_material const&              material,
-    StandardSpectra const&             spectra,
-    std::vector< MaterialData > const& library
-) -> utils::Result< Material >
+auto convert_emitter( nlohmann::json const& extras, std::string_view const name )
+    -> utils::Result< std::optional< EmitterDescription > >
+{
+    if ( !extras.contains( "ems_emitter_spectrum" ) )
+    {
+        return std::nullopt;
+    }
+    auto emitter
+        = EmitterDescription{ .spectrum = extras[ "ems_emitter_spectrum" ].get< std::string >( ) };
+    auto const lamp = ( emitter.spectrum == "fl2" ) || ( emitter.spectrum == "fl11" )
+                   || ( emitter.spectrum == "d65" ) || ( emitter.spectrum == "a" );
+    auto const line = ( emitter.spectrum == "magnetron" ) || ( emitter.spectrum == "fm" );
+    auto const tube = emitter.spectrum == "xray_tube";
+    if ( !lamp && !line && !tube )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "Emitter '{}' has unknown spectrum '{}' (use fl2, fl11, d65, a, xray_tube, magnetron "
+            "or fm)",
+            name,
+            emitter.spectrum
+        );
+    }
+
+    auto const luminance = number( extras, "ems_luminance_cd_m2" );
+    auto const power     = number( extras, "ems_power_w" );
+    auto const frequency = number( extras, "ems_frequency_mhz" );
+    auto const bandwidth = number( extras, "ems_bandwidth_mhz" );
+    if ( lamp && !luminance )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR( "Emitter '{}' needs ems_luminance_cd_m2", name );
+    }
+    if ( ( line || tube ) && !power )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR( "Emitter '{}' needs ems_power_w", name );
+    }
+    if ( line && !( frequency && bandwidth ) )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "Emitter '{}' needs ems_frequency_mhz and ems_bandwidth_mhz",
+            name
+        );
+    }
+    emitter.luminance_cd_m2 = luminance.value_or( 0.0F );
+    emitter.power_w         = power.value_or( 0.0F );
+    emitter.tube_kv         = number( extras, "ems_tube_kv" ).value_or( emitter.tube_kv );
+    emitter.frequency_mhz   = frequency.value_or( 0.0F );
+    emitter.bandwidth_mhz   = bandwidth.value_or( 0.0F );
+    return emitter;
+}
+
+auto convert_material( cgltf_material const& material ) -> utils::Result< MaterialDescription >
 {
     auto const name = name_of( material.name, "unnamed" );
     if ( material.extras.data == nullptr )
@@ -107,34 +136,36 @@ auto convert_material(
     }
     auto const id = extras[ "ems_material" ].get< std::string >( );
 
-    if ( id == "emitter" )
+    auto description = MaterialDescription{
+        .name          = name,
+        .library_id    = id == "emitter" ? std::string{ } : id,
+        .roughness     = number( extras, "ems_roughness" ).value_or( 0.0F ),
+        .temperature_k = number( extras, "ems_temperature_k" ).value_or( room_temperature_k ),
+    };
+    LTB_CHECK( description.emitter, convert_emitter( extras, name ) );
+    if ( ( id == "emitter" ) && !description.emitter )
     {
-        if ( !extras.contains( "ems_emitter_spectrum" )
-             || !extras.contains( "ems_luminance_cd_m2" ) )
+        return LTB_MAKE_UNEXPECTED_ERROR( "Emitter '{}' needs ems_emitter_spectrum", name );
+    }
+
+    auto const opening = number( extras, "ems_mesh_opening_m" );
+    auto const open    = number( extras, "ems_mesh_open_fraction" );
+    auto const thick   = number( extras, "ems_mesh_thickness_m" );
+    if ( opening || open || thick )
+    {
+        if ( !( opening && open && thick ) || ( *open <= 0.0F ) || ( *open > 1.0F )
+             || ( *thick <= 0.0F ) )
         {
             return LTB_MAKE_UNEXPECTED_ERROR(
-                "Emitter '{}' needs ems_emitter_spectrum and ems_luminance_cd_m2",
+                "Mesh material '{}' needs ems_mesh_opening_m, ems_mesh_open_fraction (0 to 1) and "
+                "a positive ems_mesh_thickness_m",
                 name
             );
         }
-        LTB_CHECK(
-            auto const spectrum,
-            emitter_spectrum( spectra, extras[ "ems_emitter_spectrum" ].get< std::string >( ) )
-        );
-        auto const luminance = extras[ "ems_luminance_cd_m2" ].get< float32 >( );
-        return Material{
-            .name                = name,
-            .albedo              = constant_spectrum( 0.0F ),
-            .emission_w_m2_sr_nm = radiance_with_luminance( spectrum, spectra.cie_1931, luminance ),
-        };
+        description.mesh
+            = MetalMesh{ .opening_m = *opening, .open_fraction = *open, .thickness_m = *thick };
     }
-
-    LTB_CHECK( auto const data, find_material( library, id ) );
-    auto const roughness
-        = extras.contains( "ems_roughness" ) ? extras[ "ems_roughness" ].get< float32 >( ) : 0.0F;
-    LTB_CHECK( auto converted, visible_material( data, roughness ) );
-    converted.name = name;
-    return converted;
+    return description;
 }
 
 /// \brief The triangles of a primitive, in object space.
@@ -220,11 +251,7 @@ auto convert_camera( cgltf_node const& node ) -> NamedView
 
 } // namespace
 
-auto load_gltf_scene(
-    std::filesystem::path const&       file,
-    StandardSpectra const&             spectra,
-    std::vector< MaterialData > const& library
-) -> utils::Result< LoadedScene >
+auto load_gltf_scene( std::filesystem::path const& file ) -> utils::Result< SceneDescription >
 {
     auto const path    = file.string( );
     auto       options = cgltf_options{ };
@@ -243,12 +270,12 @@ auto load_gltf_scene(
         );
     }
 
-    auto  loaded = LoadedScene{ };
-    auto& scene  = loaded.scene;
+    auto  loaded = SceneDescription{ };
+    auto& scene  = loaded;
 
     for ( auto index = 0UZ; index < data->materials_count; ++index )
     {
-        LTB_CHECK( auto material, convert_material( data->materials[ index ], spectra, library ) );
+        LTB_CHECK( auto material, convert_material( data->materials[ index ] ) );
         scene.materials.push_back( std::move( material ) );
     }
 
@@ -298,12 +325,11 @@ auto load_gltf_scene(
         }
     }
 
-    scene.lighting = daylight( spectra, sun_direction.value_or( glm::vec3( 0.0F, 0.0F, 1.0F ) ) );
-    if ( !sun_direction )
+    if ( scene.instances.empty( ) )
     {
-        scene.lighting.sun.reset( );
+        return LTB_MAKE_UNEXPECTED_ERROR( "{} has no meshes", path );
     }
-    LTB_CHECK( validate_scene( scene ) );
+    loaded.direction_to_sun = sun_direction;
     return loaded;
 }
 

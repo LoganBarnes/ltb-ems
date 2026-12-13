@@ -8,6 +8,7 @@
 // project
 #include "ltb/ems/gltf_scene.hpp"
 #include "ltb/ems/image_io.hpp"
+#include "ltb/ems/readout.hpp"
 #include "ltb/ems/renderer.hpp"
 #include "ltb/ems/test_scene.hpp"
 #include "ltb/ems/validation_errors.hpp"
@@ -36,9 +37,16 @@ struct CheckOptions
     uint32     sample_count = 64U;
     ViewMode   view_mode    = ViewMode::Shaded;
 
-    /// \brief The camera's exposure value at ISO 100. Without one, the scene camera's, or
-    ///        else `RenderSettings`'s default.
+    /// \brief The camera's exposure value at ISO 100. Without one: for visible light the
+    ///        scene camera's, or else `RenderSettings`'s default; for other bands, chosen
+    ///        from the image with a black level (`auto_display_range`).
     std::optional< float32 > exposure_ev100 = std::nullopt;
+
+    /// \brief The band's key (see `bands`).
+    std::string band = "visible";
+
+    /// \brief The sensor's width, m (diffraction).
+    float32 aperture_m = default_aperture_m;
 
     /// \brief The camera's angle around the scene, in degrees.
     float32 yaw_degrees = 30.0F;
@@ -77,18 +85,28 @@ auto count_distinct_colors( std::vector< uint8 > const& rgba ) -> size_t
         .size( );
 }
 
-auto load_scene( CheckOptions const& options, StandardSpectra const& spectra )
+/// \brief A scene in one band, and its cameras.
+struct LoadedScene
+{
+    Scene                    scene = { };
+    std::vector< NamedView > views = { };
+};
+
+auto load_scene( CheckOptions const& options, Band const& band, StandardSpectra const& spectra )
     -> utils::Result< LoadedScene >
 {
     if ( options.scene == "test" )
     {
+        LTB_CHECK_VALID( band.id == BandId::Visible, "The test scene only has visible light" );
         LTB_CHECK( auto scene, test_scene( spectra ) );
         return LoadedScene{ .scene = std::move( scene ) };
     }
     LTB_CHECK( auto const library, load_material_library( ) );
     auto const file
         = options.scene == "first" ? first_scene_path( ) : std::filesystem::path{ options.scene };
-    return load_gltf_scene( file, spectra, library );
+    LTB_CHECK( auto description, load_gltf_scene( file ) );
+    LTB_CHECK( auto scene, band_scene( description, band, spectra, library ) );
+    return LoadedScene{ .scene = std::move( scene ), .views = std::move( description.views ) };
 }
 
 auto choose_view( CheckOptions const& options, LoadedScene const& loaded )
@@ -137,31 +155,79 @@ auto run_check( CheckOptions const& options ) -> utils::Result< void >
 
     LTB_CHECK( auto const command_pool, vlk::CommandPool::create( gpu.device( ) ) );
     LTB_CHECK( auto const spectra, load_standard_spectra( ) );
-    LTB_CHECK( auto const loaded, load_scene( options, spectra ) );
+    LTB_CHECK( auto const band, find_band( options.band ) );
+    LTB_CHECK( auto const loaded, load_scene( options, band, spectra ) );
+    auto const sensor = band_sensor( band, spectra.cie_1931 );
     LTB_CHECK(
         auto renderer,
-        Renderer::create( gpu, command_pool, queue, loaded.scene, spectra.cie_1931, options.size )
+        Renderer::create( gpu, command_pool, queue, loaded.scene, sensor, options.size )
     );
     LTB_CHECK( auto const camera, choose_view( options, loaded ) );
 
-    auto const settings = RenderSettings{
-        .view           = camera.view,
-        .mode           = options.view_mode,
-        .exposure_ev100 = options.exposure_ev100.value_or(
-            camera.exposure_ev100.value_or( RenderSettings{ }.exposure_ev100 )
-        ),
+    auto const visible  = band.id == BandId::Visible;
+    auto       settings = RenderSettings{
+              .view = camera.view,
+              .mode = options.view_mode,
+              .exposure_ev100
+        = options.exposure_ev100.value_or( ( visible ? camera.exposure_ev100 : std::nullopt )
+                                               .value_or( RenderSettings{ }.exposure_ev100 ) ),
+              .aperture_m = options.aperture_m,
     };
+    auto const auto_exposure
+        = !options.exposure_ev100 && !visible && ( options.view_mode == ViewMode::Shaded );
+    if ( auto_exposure )
+    {
+        // All but the last sample first, to choose the display range from; the last one
+        // draws the display image with it (the samples are kept).
+        LTB_CHECK( renderer.render_and_read_pixels(
+            gpu,
+            command_pool,
+            queue,
+            settings,
+            std::max( options.sample_count, 2U ) - 1U
+        ) );
+        LTB_CHECK( auto const channels, renderer.read_accumulation( gpu, command_pool, queue ) );
+        if ( auto const range = auto_display_range( channels ) )
+        {
+            settings.exposure_ev100 = range->exposure_ev100;
+            settings.black_level    = range->black_level;
+        }
+        spdlog::info(
+            "Display range from the image: EV100 {:.1f}, black level ({:.3g}, {:.3g}, {:.3g})",
+            settings.exposure_ev100,
+            settings.black_level.x,
+            settings.black_level.y,
+            settings.black_level.z
+        );
+    }
     LTB_CHECK(
         auto const pixels,
-        renderer.render_and_read_pixels( gpu, command_pool, queue, settings, options.sample_count )
+        renderer.render_and_read_pixels(
+            gpu,
+            command_pool,
+            queue,
+            settings,
+            auto_exposure ? std::max( options.sample_count, 2U ) : options.sample_count
+        )
     );
+    if ( ( options.view_mode == ViewMode::Shaded )
+         && ( ( band.id == BandId::Microwave ) || ( band.id == BandId::Radio ) ) )
+    {
+        LTB_CHECK(
+            auto const surroundings,
+            renderer.read_surroundings( gpu, command_pool, queue )
+        );
+        auto const power = received_power_w( surroundings, band );
+        spdlog::info( "Received power (one mode): {:.3g} W ({:.1f} dBm)", power, to_dbm( power ) );
+    }
 
     auto const distinct_colors = count_distinct_colors( pixels );
     spdlog::info(
-        "Rendered {}x{}, {} view, {} samples per pixel ({} distinct colors)",
+        "Rendered {}x{}, {} view, {} band, {} samples per pixel ({} distinct colors)",
         options.size.x,
         options.size.y,
         magic_enum::enum_name( options.view_mode ),
+        band.name,
         renderer.sample_count( ),
         distinct_colors
     );
@@ -172,7 +238,19 @@ auto run_check( CheckOptions const& options ) -> utils::Result< void >
         spdlog::info( "Wrote {}", options.screenshot->string( ) );
     }
 
-    if ( distinct_colors < min_distinct_colors )
+    // Outside visible light a dark image can be right: X-rays only reach the camera straight
+    // from the tube (no scatter is modeled).
+    if ( ( distinct_colors < min_distinct_colors ) && !visible
+         && ( options.view_mode == ViewMode::Shaded ) )
+    {
+        spdlog::warn(
+            "The image has only {} distinct colors: nothing in the {} band reaches the camera "
+            "from here",
+            distinct_colors,
+            band.name
+        );
+    }
+    else if ( distinct_colors < min_distinct_colors )
     {
         return LTB_MAKE_UNEXPECTED_ERROR(
             "The image has only {} distinct colors (at least {} expected), so the scene "
@@ -214,10 +292,12 @@ auto parse_options( int32 const argc, char const* const* const argv )
         ( "height", "Image height in pixels", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.size.y ) ) )
         ( "samples", "Samples per pixel", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.sample_count ) ) )
         ( "view", "What to show: shaded, normals or depth", cxxopts::value< std::string >( )->default_value( "shaded" ) )
-        ( "ev", "Exposure value at ISO 100 (default: the scene camera's, or 15, which suits a sunny day)", cxxopts::value< float32 >( ) )
+        ( "ev", "Exposure value at ISO 100 (default: visible light, the scene camera's or 15, which suits a sunny day; other bands, chosen from the image)", cxxopts::value< float32 >( ) )
         ( "yaw", "Camera angle around the scene in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.yaw_degrees ) ) )
         ( "pitch", "Camera angle above the horizon in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.pitch_degrees ) ) )
         ( "scene", "test (built-in), first (res/scenes/first_scene.glb) or a glTF file", cxxopts::value< std::string >( )->default_value( defaults.scene ) )
+        ( "band", "xray, uv, visible, nir, thermal, microwave or radio", cxxopts::value< std::string >( )->default_value( defaults.band ) )
+        ( "aperture", "The sensor's width in meters, which sets the blur from diffraction (0 for none)", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.aperture_m ) ) )
         ( "camera", "The scene file's camera to look through (default: its first)", cxxopts::value< std::string >( )->default_value( "" ) )
         ( "distance", "Camera distance from the scene's center in meters", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.distance ) ) )
         ( "screenshot", "Write the image to this PNG file", cxxopts::value< std::string >( ) )
@@ -242,6 +322,8 @@ auto parse_options( int32 const argc, char const* const* const argv )
         options.distance      = result[ "distance" ].as< float32 >( );
         options.scene         = result[ "scene" ].as< std::string >( );
         options.camera        = result[ "camera" ].as< std::string >( );
+        options.band          = result[ "band" ].as< std::string >( );
+        options.aperture_m    = result[ "aperture" ].as< float32 >( );
         if ( result.count( "ev" ) > 0U )
         {
             options.exposure_ev100 = result[ "ev" ].as< float32 >( );
