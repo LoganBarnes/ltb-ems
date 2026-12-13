@@ -1,0 +1,9 @@
+[project]
+name = "ltb-ems-materials"
+version = "0.1.0"
+description = "Builds the material library: complex refractive index from X-rays to radio, with provenance"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "pyyaml>=6.0",
+]

@@ -142,12 +142,30 @@ Raw downloads are cached, not committed, unless the license allows it.
   - **Single-scattering microfacets** lose energy at high roughness (rough glass box in a
     furnace: 2% at α = 0.1, 14% at 0.3, 32% at 0.5). Energy compensation (Kulla–Conty) later.
 
-### 3. Material data pipeline
+### 3. Material data pipeline (done)
 - Python tool as above, with a small set of first materials: drywall/gypsum, concrete,
   window glass (soda-lime), aluminum, steel, copper, lead (X-ray shielding), wood, water,
   human tissue (skin, muscle, bone), plastic, ceramic tile, fabric.
 - C++ loader with unit tests (interpolation, band coverage).
 - **Done when:** each scene material has data or a documented model across every band.
+- Result: `tools/materials` writes 15 materials to `res/materials` (vinyl floor tile instead
+  of ceramic tile, which the USGS library and P.2040 cover). Each has n + ik from 10 pm to
+  10 m on a log grid (100 per decade, plus X-ray absorption edges), measured diffuse
+  reflectance where it exists, and per-sample provenance (measured, proxy, model,
+  interpolated); `res/materials/README.md` is the generated per-band summary. X-rays come
+  from composition (NIST attenuation by the mixture rule, Henke scattering factors), so every
+  material is covered there. Unit tests check every material at X-ray, visible, thermal,
+  2.45 GHz and FM wavelengths, and spot-check values against NIST, Hale & Querry, Gabriel and
+  P.2040. Known gaps:
+  - **Far infrared / THz** (roughly 15 µm to 1 mm) is interpolated for most materials.
+  - **Thermal infrared for diffuse materials** (drywall, concrete, wood, cotton) is an
+    assumed graybody, emissivity 0.9. ECOSTRESS has measured spectra but downloads go
+    through a form; drop them into the tool when available.
+  - **Proxies:** iron for steel, PVC for vinyl tile, cellulose for wood and cotton in the
+    optical bands, water for skin and muscle in the optical and infrared, ICRU soft tissue
+    for skin's composition, the ColorChecker "light skin" patch for skin's reflectance.
+  - Optical n, k of diffuse materials is interpolated (their measured reflectance is what
+    the renderer should use there).
 
 ### 4. The scene
 - Blender model: hospital room (bed, X-ray machine, lead-lined wall section), break room
