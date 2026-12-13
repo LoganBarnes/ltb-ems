@@ -1,0 +1,20 @@
+# System/tool-specific ignores
+.directory
+.DS_Store
+*~
+
+# Build output
+/build/
+/cmake-build-*/
+
+# IDEs
+.idea
+.vscode
+imgui.ini
+
+# Python
+__pycache__/
+.venv/
+
+# Cached material data downloads
+/tools/materials/cache/
