@@ -20,6 +20,7 @@
 // standard
 #include <cmath>
 #include <fstream>
+#include <numbers>
 #include <string>
 
 namespace ltb::ems
@@ -549,6 +550,131 @@ TEST_F( SpectralRenderingTest, PrismSpreadsTheSunIntoASpectrum )
     auto const middle = average_linear( pixels, size, glm::ivec2( size / 2U ), 1 );
     EXPECT_GT( middle.g, middle.r );
     EXPECT_GT( middle.g, middle.b );
+}
+
+} // namespace
+} // namespace ltb::ems
+
+namespace ltb::ems
+{
+namespace
+{
+
+/// \brief A box from `low` to `high`.
+auto box_instance( uint32 const material, glm::vec3 const low, glm::vec3 const high ) -> Instance
+{
+    auto const transform
+        = glm::scale( glm::translate( glm::mat4( 1.0F ), 0.5F * ( low + high ) ), high - low );
+    return { .mesh = 0U, .material = material, .world_from_object = transform };
+}
+
+/// \brief The fraction of a Lambertian emitter's radiance that a point receives as
+///        irradiance from a rectangle parallel to it, `a` by `b`, at height `c`, with a corner
+///        straight above it: pi times the view factor of a differential area to the rectangle
+///        (Howell, A Catalog of Radiation Heat Transfer Configuration Factors, B-3).
+auto corner_view_irradiance( float64 const a, float64 const b, float64 const c ) -> float64
+{
+    auto const x  = a / c;
+    auto const y  = b / c;
+    auto const sx = std::sqrt( 1.0 + ( x * x ) );
+    auto const sy = std::sqrt( 1.0 + ( y * y ) );
+    return 0.5 * ( ( x / sx ) * std::atan( y / sx ) + ( y / sy ) * std::atan( x / sy ) );
+}
+
+/// \brief The display luma of the floor at the middle of the image.
+auto floor_luma( std::vector< uint8 > const& pixels, glm::uvec2 const size ) -> float32
+{
+    auto const rendered = average_linear( pixels, size, glm::ivec2( size / 2U ), 2 );
+    return ( 0.2126F * rendered.r ) + ( 0.7152F * rendered.g ) + ( 0.0722F * rendered.b );
+}
+
+/// \brief Looking down at the origin from 0.8 m up, steeply enough that the pixels
+///        `floor_luma` averages cover only a few centimeters of floor.
+auto floor_settings( float32 const floor_luminance ) -> RenderSettings
+{
+    return {
+        .view           = { .eye = { 0.0F, -1.0F, 0.8F }, .look_at = { 0.0F, 0.0F, 0.0F } },
+        .exposure_ev100 = exposure_for( floor_luminance, 0.5F ),
+    };
+}
+
+TEST_F( SpectralRenderingTest, EmittersLightDiffuseSurfaces )
+{
+    // A 2 x 2 m lamp panel 1 m above a grey floor, in a black sky: the floor's radiance is
+    // albedo / pi times the irradiance from four corner rectangles. (A much larger lamp
+    // would converge slowly: points on it are picked by area, not by solid angle.)
+    constexpr auto size      = glm::uvec2{ 32U, 32U };
+    constexpr auto albedo    = 0.3F;
+    constexpr auto luminance = 5000.0F;
+    auto const&    cmfs      = spectra( ).cie_1931;
+
+    auto const scene = Scene{
+        .meshes    = { unit_box_mesh( ) },
+        .materials = {
+            Material{ .name = "floor", .albedo = constant_spectrum( albedo ) },
+            Material{
+                .name                = "lamp",
+                .albedo              = constant_spectrum( 0.0F ),
+                .emission_w_m2_sr_nm = radiance_with_luminance( spectra( ).illuminant_fl2, cmfs, luminance ),
+            },
+        },
+        .instances = {
+            box_instance( 0U, { -10.0F, -10.0F, -1.0F }, { 10.0F, 10.0F, 0.0F } ),
+            box_instance( 1U, { -1.0F, -1.0F, 1.0F }, { 1.0F, 1.0F, 1.001F } ),
+        },
+        .lighting = { .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ) },
+    };
+    auto const expected_luminance = static_cast< float32 >(
+        albedo * luminance * 4.0 * corner_view_irradiance( 1.0, 1.0, 1.0 ) / std::numbers::pi
+    );
+
+    auto const pixels = render( scene, floor_settings( expected_luminance ), size, 1024U );
+    ASSERT_FALSE( pixels.empty( ) );
+    EXPECT_NEAR( floor_luma( pixels, size ), 0.5F, 0.015F );
+}
+
+TEST_F( SpectralRenderingTest, SunlightPassesThroughGlass )
+{
+    // A clear pane between the overhead sun and a dark floor: the floor gets the sun's
+    // irradiance times the pane's transmittance at normal incidence, (1 - R)^2 with
+    // R = ((n - 1) / (n + 1))^2 (multiple reflections inside the pane are left out). The
+    // floor is dark so light bouncing between it and the pane hardly adds anything.
+    constexpr auto size       = glm::uvec2{ 32U, 32U };
+    constexpr auto albedo     = 0.1F;
+    constexpr auto n          = 1.5F;
+    constexpr auto absorption = 2.0F; // Per meter, through 0.1 m.
+    auto const&    cmfs       = spectra( ).cie_1931;
+
+    auto const sun = constant_spectrum( 1.0F );
+    auto const scene = Scene{
+        .meshes    = { unit_box_mesh( ) },
+        .materials = {
+            Material{ .name = "floor", .albedo = constant_spectrum( albedo ) },
+            Material{
+                .name             = "pane",
+                .surface          = Surface::Dielectric,
+                .ior_n            = constant_spectrum( n ),
+                .absorption_per_m = constant_spectrum( absorption ),
+            },
+        },
+        .instances = {
+            box_instance( 0U, { -10.0F, -10.0F, -1.0F }, { 10.0F, 10.0F, 0.0F } ),
+            box_instance( 1U, { -2.0F, -2.0F, 1.5F }, { 2.0F, 2.0F, 1.6F } ),
+        },
+        .lighting = {
+            .sun                     = Sun{ .direction_to_sun = { 0.0F, 0.0F, 1.0F }, .irradiance_w_m2_nm = sun },
+            .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ),
+        },
+    };
+    auto const reflectance = std::pow( ( n - 1.0F ) / ( n + 1.0F ), 2.0F );
+    auto const transmittance
+        = std::pow( 1.0F - reflectance, 2.0F ) * std::exp( -absorption * 0.1F );
+    auto const expected_luminance
+        = albedo / glm::pi< float32 >( ) * transmittance * luminance_cd_m2( sun, cmfs );
+
+    auto const pixels = render( scene, floor_settings( expected_luminance ), size, 256U );
+    ASSERT_FALSE( pixels.empty( ) );
+    EXPECT_NEAR( floor_luma( pixels, size ), 0.5F, 0.015F );
 }
 
 } // namespace

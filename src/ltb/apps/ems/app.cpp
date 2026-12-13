@@ -5,7 +5,6 @@
 
 // project
 #include "ltb/ems/ltb_ems_config.hpp"
-#include "ltb/ems/test_scene.hpp"
 #include "ltb/exec/app_defaults.hpp"
 #include "ltb/gui/imgui.hpp"
 #include "ltb/rt/ray_tracing_setup.hpp"
@@ -91,7 +90,8 @@ EmsApp::EmsApp(
     vlk::objs::VulkanCommandAndSync   cmd_and_sync,
     Renderer                          renderer,
     vk::UniqueSampler                 sampler,
-    vlk::objs::VulkanGraphicsPipeline display
+    vlk::objs::VulkanGraphicsPipeline display,
+    std::vector< NamedView >          cameras
 )
     : gpu_( std::move( gpu ) )
     , graphics_queue_( graphics_queue )
@@ -102,6 +102,7 @@ EmsApp::EmsApp(
     , renderer_( std::move( renderer ) )
     , sampler_( std::move( sampler ) )
     , display_( std::move( display ) )
+    , cameras_( std::move( cameras ) )
 {
 }
 
@@ -145,14 +146,16 @@ auto EmsApp::create( window::GlfwWindow const& window ) -> utils::Result< EmsApp
     );
 
     LTB_CHECK( auto const spectra, load_standard_spectra( ) );
-    LTB_CHECK( auto const scene, test_scene( spectra ) );
+    LTB_CHECK( auto const library, load_material_library( ) );
+    LTB_CHECK( auto loaded, load_gltf_scene( first_scene_path( ), spectra, library ) );
+    LTB_CHECK_VALID( !loaded.views.empty( ), "The scene needs a camera" );
     LTB_CHECK(
         auto renderer,
         Renderer::create(
             gpu,
             cmd_and_sync.command_pool( ),
             graphics_queue,
-            scene,
+            loaded.scene,
             spectra.cie_1931,
             to_size( presentation.swapchain( ).settings( ).extent )
         )
@@ -181,9 +184,21 @@ auto EmsApp::create( window::GlfwWindow const& window ) -> utils::Result< EmsApp
         std::move( renderer ),
         std::move( sampler ),
         std::move( display ),
+        std::move( loaded.views ),
     };
     app.use_rendered_image( );
+    app.use_camera( 0UZ );
     return app;
+}
+
+auto EmsApp::use_camera( size_t const index ) -> void
+{
+    camera_index_ = index;
+    view_         = cameras_[ index ].view;
+    if ( cameras_[ index ].exposure_ev100 )
+    {
+        exposure_ev100_ = *cameras_[ index ].exposure_ev100;
+    }
 }
 
 auto EmsApp::use_rendered_image( ) -> void
@@ -233,13 +248,14 @@ auto EmsApp::handle_camera_input( ) -> void
 
     if ( ImGui::IsMouseDragging( ImGuiMouseButton_Left ) )
     {
-        // Dragging right turns the scene right, dragging up looks down on it.
-        auto const delta = glm::vec2( -io.MouseDelta.x, io.MouseDelta.y ) * radians_per_pixel;
-        camera_          = rotate( camera_, delta );
+        // The scene moves with the mouse: dragging right turns the camera left, dragging up
+        // looks down.
+        auto const delta = glm::vec2( io.MouseDelta.x, io.MouseDelta.y ) * radians_per_pixel;
+        view_            = turn( view_, delta );
     }
     if ( io.MouseWheel != 0.0F )
     {
-        camera_ = zoom( camera_, io.MouseWheel );
+        view_ = zoom( view_, io.MouseWheel );
     }
 }
 
@@ -252,6 +268,22 @@ auto EmsApp::configure_gui( ) -> void
         ImGui::Text( "GPU: %s", gpu_.physical_device( ).properties( ).deviceName.data( ) );
         ImGui::Text( "FPS: %.1f", static_cast< double >( ImGui::GetIO( ).Framerate ) );
         ImGui::Text( "Samples: %u", renderer_.sample_count( ) );
+
+        if ( ImGui::BeginCombo( "Camera", cameras_[ camera_index_ ].name.c_str( ) ) )
+        {
+            for ( auto index = 0UZ; index < cameras_.size( ); ++index )
+            {
+                if ( ImGui::Selectable( cameras_[ index ].name.c_str( ), index == camera_index_ ) )
+                {
+                    this->use_camera( index );
+                }
+            }
+            ImGui::EndCombo( );
+        }
+        if ( ImGui::Button( "Reset camera" ) )
+        {
+            this->use_camera( camera_index_ );
+        }
         ImGui::
             SliderInt( "Max samples", &max_samples_, 1, 16384, "%d", ImGuiSliderFlags_Logarithmic );
 
@@ -265,7 +297,7 @@ auto EmsApp::configure_gui( ) -> void
 
         ImGui::SliderFloat( "Exposure (EV100)", &exposure_ev100_, 0.0F, 20.0F, "%.1f" );
 
-        ImGui::TextDisabled( "Drag to turn the camera, scroll to zoom" );
+        ImGui::TextDisabled( "Drag to look around, scroll to zoom" );
     }
     ImGui::End( );
 }
@@ -322,11 +354,8 @@ auto EmsApp::record_render_commands( vlk::objs::FrameInfo const& frame ) -> util
 {
     auto const& commands = frame.command_buffer;
 
-    auto const settings = RenderSettings{
-        .view           = to_view( camera_ ),
-        .mode           = view_mode_,
-        .exposure_ev100 = exposure_ev100_
-    };
+    auto const settings
+        = RenderSettings{ .view = view_, .mode = view_mode_, .exposure_ev100 = exposure_ev100_ };
 
     // Stops adding samples once the image has enough, unless something changed.
     auto const max_samples = static_cast< uint32 >( max_samples_ );

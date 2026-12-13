@@ -1,0 +1,8 @@
+[project]
+name = "ltb-ems-scene"
+version = "0.1.0"
+description = "Builds the first scene in Blender (as a Python module) and exports it as glTF"
+requires-python = "==3.11.*"
+dependencies = [
+    "bpy>=4.2,<4.6",
+]

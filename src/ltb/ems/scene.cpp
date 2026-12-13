@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <numeric>
 #include <ranges>
 
 namespace ltb::ems
@@ -215,6 +216,75 @@ auto validate_scene( Scene const& scene ) -> utils::Result< void >
     return utils::success( );
 }
 
+namespace
+{
+
+auto world_position( Instance const& instance, TriangleMesh const& mesh, size_t const index )
+    -> glm::vec3
+{
+    return glm::vec3(
+        instance.world_from_object * glm::vec4( mesh.positions[ mesh.indices[ index ] ], 1.0F )
+    );
+}
+
+/// \brief Every triangle of every instance whose material emits, in world space, with the
+///        probabilities of picking each (proportional to area times luminance).
+auto pack_emitters( PackedScene& packed, Scene const& scene, Spectrum const& y_bar ) -> void
+{
+    auto weights = std::vector< float64 >{ };
+    for ( auto const& instance : scene.instances )
+    {
+        auto const& material = scene.materials[ instance.material ];
+        auto const  luminance
+            = integrate_product( material.emission_w_m2_sr_nm, y_bar, visible_grid );
+        if ( luminance <= 0.0F )
+        {
+            continue;
+        }
+        auto const& mesh = scene.meshes[ instance.mesh ];
+        for ( auto first = 0UZ; first + 2UZ < mesh.indices.size( ); first += 3UZ )
+        {
+            auto const p0   = world_position( instance, mesh, first );
+            auto const p1   = world_position( instance, mesh, first + 1UZ );
+            auto const p2   = world_position( instance, mesh, first + 2UZ );
+            auto const area = 0.5F * glm::length( glm::cross( p1 - p0, p2 - p0 ) );
+            if ( area <= 0.0F )
+            {
+                continue;
+            }
+            weights.push_back(
+                static_cast< float64 >( area ) * static_cast< float64 >( luminance )
+            );
+            packed.emitters.push_back( {
+                .p0_cdf         = glm::vec4( p0, 0.0F ),
+                .p1_probability = glm::vec4( p1, 0.0F ),
+                .p2_material    = glm::vec4( p2, static_cast< float32 >( instance.material ) ),
+            } );
+        }
+    }
+
+    auto const total = std::accumulate( weights.begin( ), weights.end( ), 0.0 );
+    auto       cdf   = 0.0;
+    for ( auto index = 0UZ; index < weights.size( ); ++index )
+    {
+        cdf += weights[ index ] / total;
+        packed.emitters[ index ].p0_cdf.w = static_cast< float32 >( cdf );
+        packed.emitters[ index ].p1_probability.w
+            = static_cast< float32 >( weights[ index ] / total );
+    }
+    if ( !packed.emitters.empty( ) )
+    {
+        packed.emitters.back( ).p0_cdf.w = 1.0F; // Exactly, despite rounding.
+    }
+    packed.lighting.emitter_count = static_cast< uint32 >( packed.emitters.size( ) );
+    if ( packed.emitters.empty( ) )
+    {
+        packed.emitters.emplace_back( );
+    }
+}
+
+} // namespace
+
 auto pack_scene(
     Scene const&    scene,
     Spectrum const& x_bar,
@@ -234,6 +304,7 @@ auto pack_scene(
     pack_lighting( packed, scene.lighting );
     packed.materials = scene.materials | std::views::transform( PackMaterial{ packed } )
                      | std::ranges::to< std::vector >( );
+    pack_emitters( packed, scene, y_bar );
     return packed;
 }
 

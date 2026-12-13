@@ -30,6 +30,7 @@ enum Binding : uint32
     MaterialsBinding    = 6U,
     SpectraBinding      = 7U,
     LightingBinding     = 8U,
+    EmittersBinding     = 9U,
 };
 
 constexpr auto display_bytes_per_pixel = vk::DeviceSize{ 4U };
@@ -79,6 +80,7 @@ auto create_pipeline( vlk::objs::VulkanGpu const& gpu, vlk::RayTracingFunctions 
                 binding( MaterialsBinding, eStorageBuffer, eRaygenKHR ),
                 binding( SpectraBinding, eStorageBuffer, eRaygenKHR ),
                 binding( LightingBinding, eStorageBuffer, eRaygenKHR ),
+                binding( EmittersBinding, eStorageBuffer, eRaygenKHR ),
             },
             .uniform_push_constants = {
                 vk::PushConstantRange{ }
@@ -121,6 +123,7 @@ auto write_scene_descriptors(
     auto const materials_info = scene.buffer_info( GpuScene::Materials );
     auto const spectra_info   = scene.buffer_info( GpuScene::Spectra );
     auto const lighting_info  = scene.buffer_info( GpuScene::LightingRange );
+    auto const emitters_info  = scene.buffer_info( GpuScene::Emitters );
 
     auto const set = pipeline.descriptor_set( );
 
@@ -139,6 +142,7 @@ auto write_scene_descriptors(
         storage_buffer_write( set, MaterialsBinding, materials_info ),
         storage_buffer_write( set, SpectraBinding, spectra_info ),
         storage_buffer_write( set, LightingBinding, lighting_info ),
+        storage_buffer_write( set, EmittersBinding, emitters_info ),
     };
     gpu.device( ).get( ).updateDescriptorSets( writes, { } );
 }

@@ -156,11 +156,26 @@ struct LightingRecord
     /// \brief Indices in the packed spectra.
     uint32 sun_spectrum = 0U;
     uint32 sky_spectrum = 0U;
-    uint32 padding0     = 0U;
-    uint32 padding1     = 0U;
+
+    /// \brief How many emitting triangles there are to sample (`PackedScene::emitters`).
+    uint32 emitter_count = 0U;
+    uint32 padding       = 0U;
 };
 
 static_assert( sizeof( LightingRecord ) == 32U, "Must match LightingRecord in scene.glsl" );
+
+/// \brief An emitting triangle in world space, for sampling lights directly. Matches
+///        `EmitterRecord` in `scene.glsl`. Triangles are picked with probability proportional
+///        to area times luminance.
+struct EmitterRecord
+{
+    /// \brief The corners, counterclockwise seen from the side that emits.
+    glm::vec4 p0_cdf         = { }; // w: the cumulative probability up to and including this one.
+    glm::vec4 p1_probability = { }; // w: the probability of picking this one.
+    glm::vec4 p2_material    = { }; // w: the material index (exactly representable).
+};
+
+static_assert( sizeof( EmitterRecord ) == 48U, "Must match EmitterRecord in scene.glsl" );
 
 /// \brief The order of the spectra every packed scene starts with. Must match `spectra.glsl`.
 enum PackedSpectrum : uint32
@@ -184,6 +199,9 @@ struct PackedScene
     std::vector< InstanceRecord > instances = { };
     std::vector< MaterialRecord > materials = { };
     LightingRecord                lighting  = { };
+
+    /// \brief Every emitting triangle (at least one record, so the buffer isn't empty).
+    std::vector< EmitterRecord > emitters = { };
 
     /// \brief `visible_grid.count` values per spectrum, in `PackedSpectrum` order, then each
     ///        material's spectra.

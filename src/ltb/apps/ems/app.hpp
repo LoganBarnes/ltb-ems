@@ -4,6 +4,7 @@
 #pragma once
 
 // project
+#include "ltb/ems/gltf_scene.hpp"
 #include "ltb/ems/renderer.hpp"
 #include "ltb/exec/update_loop.hpp"
 #include "ltb/gui/imgui_glfw_vulkan_setup.hpp"
@@ -38,13 +39,18 @@ private:
         vlk::objs::VulkanCommandAndSync   cmd_and_sync,
         Renderer                          renderer,
         vk::UniqueSampler                 sampler,
-        vlk::objs::VulkanGraphicsPipeline display
+        vlk::objs::VulkanGraphicsPipeline display,
+        std::vector< NamedView >          cameras
     );
+
+    /// \brief Looks through the scene's camera `index`, at its exposure.
+    auto use_camera( size_t index ) -> void;
 
     /// \brief Points every frame's display descriptor set at the renderer's image.
     auto use_rendered_image( ) -> void;
 
-    /// \brief Turns and zooms the camera with the mouse, unless the GUI is using it.
+    /// \brief Turns the camera where it stands and zooms it with the mouse, unless the GUI
+    ///        is using it.
     auto handle_camera_input( ) -> void;
     auto configure_gui( ) -> void;
     auto rebuild_presentation( vlk::objs::Rebuild rebuild ) -> utils::Result< void >;
@@ -61,8 +67,11 @@ private:
     vk::UniqueSampler                 sampler_;
     vlk::objs::VulkanGraphicsPipeline display_;
 
-    OrbitCamera camera_    = { };
-    ViewMode    view_mode_ = ViewMode::Shaded;
+    /// \brief The scene's cameras, and the view from the one in use as the mouse moved it.
+    std::vector< NamedView > cameras_      = { };
+    size_t                   camera_index_ = 0UZ;
+    CameraView               view_         = { };
+    ViewMode                 view_mode_    = ViewMode::Shaded;
 
     /// \brief The camera's exposure value at ISO 100.
     float32 exposure_ev100_ = RenderSettings{ }.exposure_ev100;

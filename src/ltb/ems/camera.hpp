@@ -57,6 +57,17 @@ auto rotate( OrbitCamera camera, glm::vec2 delta_radians ) -> OrbitCamera;
 [[nodiscard( "Const computation" )]]
 auto zoom( OrbitCamera camera, float32 steps ) -> OrbitCamera;
 
+/// \brief Turns `view` where it stands by `delta_radians` (x to the left around the
+///        vertical axis, y up), keeping its vertical axis +z. It stays just short of looking
+///        straight up or down.
+[[nodiscard( "Const computation" )]]
+auto turn( CameraView view, glm::vec2 delta_radians ) -> CameraView;
+
+/// \brief Narrows `view`'s field of view (positive `steps`) or widens it, by 10% per step,
+///        between 10 and 100 degrees.
+[[nodiscard( "Const computation" )]]
+auto zoom( CameraView view, float32 steps ) -> CameraView;
+
 /// \brief What each pixel shows.
 enum class ViewMode : uint32
 {

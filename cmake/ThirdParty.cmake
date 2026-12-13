@@ -64,6 +64,50 @@ if( stb_ADDED )
   )
 endif()
 
+# glTF loading (single header; the implementation is compiled in gltf_scene.cpp)
+cpmaddpackage(
+  NAME
+  cgltf
+  GITHUB_REPOSITORY
+  jkuhlmann/cgltf
+  VERSION
+  1.15
+  DOWNLOAD_ONLY
+  TRUE
+)
+
+if( cgltf_ADDED )
+  add_library(
+    cgltf
+    INTERFACE
+  )
+  add_library(
+    cgltf::cgltf
+    ALIAS
+    cgltf
+  )
+  target_include_directories(
+    cgltf
+    SYSTEM
+    INTERFACE
+    $<BUILD_INTERFACE:${cgltf_SOURCE_DIR}>
+  )
+endif()
+
+# JSON (glTF extras)
+cpmaddpackage(
+  NAME
+  nlohmann_json
+  GITHUB_REPOSITORY
+  nlohmann/json
+  VERSION
+  3.11.3
+  OPTIONS
+  "JSON_BuildTests OFF"
+  SYSTEM
+  YES
+)
+
 cpmaddpackage(
   NAME
   LtbVlk

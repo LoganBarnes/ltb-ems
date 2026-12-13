@@ -84,6 +84,9 @@ target_link_libraries(
   PRIVATE
   # Image writing
   stb::stb
+  # Scene loading
+  cgltf::cgltf
+  nlohmann_json::nlohmann_json
 )
 target_include_directories(
   LtbEms

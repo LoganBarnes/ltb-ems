@@ -18,3 +18,6 @@ __pycache__/
 
 # Cached material data downloads
 /tools/*/cache/
+
+# Blender backups
+*.blend1

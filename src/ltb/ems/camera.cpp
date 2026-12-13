@@ -22,6 +22,9 @@ constexpr auto zoom_per_step  = 0.9F;
 /// \brief Keeps the camera from looking straight up or down, where "right" is undefined.
 constexpr auto max_pitch = glm::half_pi< float32 >( ) - 0.01F;
 
+constexpr auto min_fov_y = glm::radians( 10.0F );
+constexpr auto max_fov_y = glm::radians( 100.0F );
+
 } // namespace
 
 auto to_view( OrbitCamera const& camera ) -> CameraView
@@ -45,6 +48,31 @@ auto rotate( OrbitCamera camera, glm::vec2 const delta_radians ) -> OrbitCamera
     camera.yaw   = std::fmod( camera.yaw + delta_radians.x, glm::two_pi< float32 >( ) );
     camera.pitch = std::clamp( camera.pitch + delta_radians.y, -max_pitch, max_pitch );
     return camera;
+}
+
+auto turn( CameraView view, glm::vec2 const delta_radians ) -> CameraView
+{
+    auto const forward = glm::normalize( view.look_at - view.eye );
+    auto const yaw     = std::atan2( forward.y, forward.x ) + delta_radians.x;
+    auto const pitch   = std::clamp(
+        std::asin( std::clamp( forward.z, -1.0F, 1.0F ) ) + delta_radians.y,
+        -max_pitch,
+        max_pitch
+    );
+    auto const horizontal = std::cos( pitch );
+
+    view.look_at
+        = view.eye
+        + glm::
+              vec3( horizontal * std::cos( yaw ), horizontal * std::sin( yaw ), std::sin( pitch ) );
+    view.vertical = { 0.0F, 0.0F, 1.0F };
+    return view;
+}
+
+auto zoom( CameraView view, float32 const steps ) -> CameraView
+{
+    view.fov_y = std::clamp( view.fov_y * std::pow( zoom_per_step, steps ), min_fov_y, max_fov_y );
+    return view;
 }
 
 auto zoom( OrbitCamera camera, float32 const steps ) -> OrbitCamera

@@ -32,6 +32,9 @@ layout(set = 0, binding = 7) readonly buffer Spectra {
 layout(set = 0, binding = 8) readonly buffer Lighting {
     LightingRecord lighting;
 };
+layout(set = 0, binding = 9) readonly buffer Emitters {
+    EmitterRecord emitters[];
+};
 
 #include "spectra.glsl"
 
@@ -72,48 +75,173 @@ const float sun_solid_angle   = 6.798e-5; // 2 pi (1 - cos_sun_radius) steradian
 // Conductors and dielectrics smoother than this are perfectly smooth (mirror-like).
 const float smooth_roughness  = 0.001;
 
+// How many glass surfaces a shadow ray passes through before it gives up.
+const int   max_shadow_surfaces = 8;
+
+// Which kind of reflection `surface_response` evaluates.
+const int   diffuse_lobe    = 0;
+const int   conductor_lobe  = 1;
+const int   dielectric_lobe = 2; // Reflection off the outside of a dielectric.
+
 // The distance at which the depth view is half as bright as up close, in meters.
 const float depth_half_distance = 5.0;
 
-void trace(vec3 origin, vec3 direction) {
+void trace_to(vec3 origin, vec3 direction, float distance) {
     traceRayEXT(
         scene, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, scene_miss_index,
-        origin, min_distance, direction, max_distance,
+        origin, min_distance, direction, distance,
         0 // The location of `payload`.
     );
 }
 
-bool is_in_shadow(vec3 position, vec3 direction_to_light) {
+void trace(vec3 origin, vec3 direction) {
+    trace_to(origin, direction, max_distance);
+}
+
+bool is_in_shadow(vec3 position, vec3 direction_to_light, float distance) {
     // The shadow miss shader clears this. Nothing else runs: the first hit ends the ray.
     in_shadow = true;
     traceRayEXT(
         scene,
         gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
         0xFF, 0, 0, shadow_miss_index,
-        position, min_distance, direction_to_light, max_distance,
+        position, min_distance, direction_to_light, distance,
         1 // The location of `in_shadow`.
     );
     return in_shadow;
 }
 
-// The sun's light that rough microfacets reflect towards `view` (in the surface's frame,
-// `frame`), with the Fresnel reflectance of a conductor or of a dielectric seen from outside.
-// `position` is just off the surface.
-vec4 sun_glint(mat3 frame, vec3 view, vec3 position, float alpha, vec4 sun_irradiance, MaterialRecord material,
-               vec4 wavelengths_nm, bool conductor) {
-    vec3 direction_to_sun = lighting.direction_to_sun.xyz;
-    vec3 light            = transpose(frame) * direction_to_sun;
-    if (lighting.direction_to_sun.w <= 0.0 || light.z <= 0.0 || is_in_shadow(position, direction_to_sun)) {
+// The fraction of light at each wavelength that comes in a straight line from `distance`
+// away along `direction` to `position`: none if something opaque is in the way; through
+// dielectrics, their Fresnel transmission at each surface and their absorption inside.
+// Bending at the surfaces is ignored, which is exact for flat panes like windows and only
+// approximate for lenses and prisms. Overwrites the payload.
+vec4 transmittance(vec3 position, vec3 direction, float distance, vec4 wavelengths_nm) {
+    if (!is_in_shadow(position, direction, distance)) {
+        return vec4(1.0);
+    }
+    vec4  result    = vec4(1.0);
+    vec3  origin    = position;
+    float remaining = distance;
+    for (int surface = 0; surface < max_shadow_surfaces; ++surface) {
+        trace_to(origin, direction, remaining);
+        if (!payload.hit) {
+            return result;
+        }
+        MaterialRecord material = materials[payload.material];
+        if (material.surface != dielectric_surface) {
+            return vec4(0.0);
+        }
+        vec4 eta = spectrum_values(material.ior_n_spectrum, wavelengths_nm);
+        result *= 1.0 - fresnel_dielectric(abs(dot(payload.normal, direction)), payload.entering ? vec4(1.0) : eta,
+                                           payload.entering ? eta : vec4(1.0));
+        if (!payload.entering) {
+            result *= exp(-spectrum_values(material.absorption_spectrum, wavelengths_nm) * payload.distance);
+        }
+        origin     = payload.position + direction * min_distance;
+        remaining -= payload.distance + min_distance;
+        if (remaining <= min_distance) {
+            return result;
+        }
+    }
+    return vec4(0.0);
+}
+
+// A point on an emitter, picked with probability proportional to area times luminance: the
+// direction and distance to it from `position`, and the radiance it sends towards
+// `position` divided by the probability density of picking that direction. False if the
+// point faces away.
+bool sample_emitter(vec3 position, vec4 wavelengths_nm, inout uint random_state,
+                    out vec3 direction, out float distance, out vec4 radiance_over_density) {
+    uint count = lighting.emitter_count;
+    if (count == 0) {
+        return false;
+    }
+    // The first emitter whose cumulative probability reaches the random number.
+    float choice = random_float(random_state);
+    uint  low    = 0;
+    uint  high   = count - 1;
+    while (low < high) {
+        uint middle = (low + high) / 2;
+        if (emitters[middle].p0_cdf.w < choice) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    EmitterRecord emitter = emitters[low];
+    vec3          p0      = emitter.p0_cdf.xyz;
+    vec3          p1      = emitter.p1_probability.xyz;
+    vec3          p2      = emitter.p2_material.xyz;
+
+    // A uniformly random point on the triangle.
+    vec2  random = random_vec2(random_state);
+    float root   = sqrt(random.x);
+    vec3  point  = (1.0 - root) * p0 + root * (1.0 - random.y) * p1 + root * random.y * p2;
+
+    vec3  cross_product = cross(p1 - p0, p2 - p0);
+    float area          = 0.5 * length(cross_product);
+    vec3  to_point      = point - position;
+    float distance2     = dot(to_point, to_point);
+    distance            = sqrt(distance2);
+    direction           = to_point / distance;
+
+    float cosine_at_light = dot(normalize(cross_product), -direction);
+    if (cosine_at_light <= 0.0 || area <= 0.0) {
+        return false;
+    }
+    // Area density (probability / area) converted to solid angle.
+    float density         = (emitter.p1_probability.w / area) * distance2 / cosine_at_light;
+    MaterialRecord light  = materials[uint(emitter.p2_material.w)];
+    radiance_over_density = spectrum_values(light.emission_spectrum, wavelengths_nm) / density;
+    return true;
+}
+
+// The BRDF times the cosine at the light, for light arriving from `light` (world space) and
+// leaving towards `view` (in the surface's frame, `frame`). The diffuse lobe leaves out the
+// albedo (the caller applies it).
+vec4 surface_response(int lobe, mat3 frame, vec3 view, vec3 light_world, float alpha, MaterialRecord material,
+                      vec4 wavelengths_nm) {
+    vec3 light = transpose(frame) * light_world;
+    if (light.z <= 0.0) {
         return vec4(0.0);
+    }
+    if (lobe == diffuse_lobe) {
+        return vec4(light.z / pi);
     }
     vec3 half_vector = normalize(view + light);
     vec4 n           = spectrum_values(material.ior_n_spectrum, wavelengths_nm);
-    vec4 fresnel     = conductor ? fresnel_conductor(dot(view, half_vector), n, spectrum_values(material.ior_k_spectrum, wavelengths_nm))
-                                 : fresnel_dielectric(dot(view, half_vector), vec4(1.0), n);
+    vec4 fresnel     = lobe == conductor_lobe
+                         ? fresnel_conductor(dot(view, half_vector), n, spectrum_values(material.ior_k_spectrum, wavelengths_nm))
+                         : fresnel_dielectric(dot(view, half_vector), vec4(1.0), n);
+    // F D G / (4 cos_view cos_light), times cos_light.
+    return fresnel * (ggx_distribution(half_vector, alpha) * ggx_masking_shadowing(view, light, alpha) / (4.0 * view.z));
+}
 
-    // The microfacet BRDF, F D G / (4 cos_view cos_light), times the irradiance's cosine.
-    float microfacets = ggx_distribution(half_vector, alpha) * ggx_masking_shadowing(view, light, alpha) / (4.0 * view.z);
-    return fresnel * sun_irradiance * microfacets;
+// Light from the sun and from one point on an emitter, reflected towards `view`.
+// `position` is just off the surface. Overwrites the payload.
+vec4 direct_light(int lobe, vec3 position, mat3 frame, vec3 view, float alpha, MaterialRecord material,
+                  vec4 wavelengths_nm, vec4 sun_irradiance, inout uint random_state) {
+    vec4 light = vec4(0.0);
+    if (lighting.direction_to_sun.w > 0.0) {
+        vec3 direction_to_sun = lighting.direction_to_sun.xyz;
+        vec4 response         = surface_response(lobe, frame, view, direction_to_sun, alpha, material, wavelengths_nm);
+        if (any(greaterThan(response, vec4(0.0)))) {
+            light += response * sun_irradiance * transmittance(position, direction_to_sun, max_distance, wavelengths_nm);
+        }
+    }
+    vec3  direction;
+    float distance;
+    vec4  radiance_over_density;
+    if (sample_emitter(position, wavelengths_nm, random_state, direction, distance, radiance_over_density)) {
+        vec4 response = surface_response(lobe, frame, view, direction, alpha, material, wavelengths_nm);
+        if (any(greaterThan(response, vec4(0.0)))) {
+            // Stop just short of the emitter.
+            light += response * radiance_over_density
+                   * transmittance(position, direction, distance - 2.0 * min_distance, wavelengths_nm);
+        }
+    }
+    return light;
 }
 
 // The spectral radiance arriving along a ray from `origin` in `direction`, at four
@@ -130,19 +258,19 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
     // Whether only the hero wavelength is left, after refraction split the wavelengths up.
     bool dispersed = false;
 
-    // Whether reaching the sun's disk counts: only on paths that have been perfectly specular
-    // since the camera. Elsewhere the sun is sampled directly, and counting it as well would
-    // count it twice. This leaves out sun caustics (sunlight focused onto diffuse surfaces by
-    // mirrors and glass): a path tracer finds them only by hitting the tiny sun at random,
-    // which takes far too many samples.
-    bool sun_counts = true;
+    // Whether hitting a light (the sun's disk or an emitter) counts: only on paths that have
+    // been perfectly specular since the camera. Elsewhere lights are sampled directly, and
+    // counting them as well would count them twice. This leaves out caustics (light focused
+    // onto diffuse surfaces by mirrors and glass): a path tracer finds them only by hitting
+    // the light at random, which takes far too many samples for small lights like the sun.
+    bool lights_count = true;
 
     for (int bounce = 0; bounce <= max_bounces; ++bounce) {
         trace(origin, direction);
 
         if (!payload.hit) {
             radiance += throughput * sky_radiance;
-            if (sun_counts && has_sun && dot(direction, direction_to_sun) >= cos_sun_radius) {
+            if (lights_count && has_sun && dot(direction, direction_to_sun) >= cos_sun_radius) {
                 radiance += throughput * (sun_irradiance / sun_solid_angle);
             }
             break;
@@ -158,7 +286,7 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
         vec3 view     = -direction;
         vec3 position = hit + normal * min_distance; // Just off the surface, on the ray's side.
 
-        if (entering) {
+        if (entering && lights_count) {
             radiance += throughput * spectrum_values(material.emission_spectrum, wavelengths_nm);
         }
 
@@ -166,13 +294,12 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
             // Lambertian: light from the sun directly (it is too small to hit by chance), then
             // a bounce in a random direction for everything else.
             throughput *= spectrum_values(material.albedo_spectrum, wavelengths_nm);
-
-            float cosine_to_sun = dot(normal, direction_to_sun);
-            if (has_sun && cosine_to_sun > 0.0 && !is_in_shadow(position, direction_to_sun)) {
-                radiance += throughput * sun_irradiance * (cosine_to_sun / pi);
+            if (any(greaterThan(throughput, vec4(0.0)))) {
+                radiance += throughput * direct_light(diffuse_lobe, position, normal_frame(normal), vec3(0.0, 0.0, 1.0), 0.0,
+                                                      material, wavelengths_nm, sun_irradiance, random_state);
             }
             direction  = cosine_weighted_direction(normal, random_vec2(random_state));
-            sun_counts = false;
+            lights_count = false;
 
         } else if (material.surface == conductor_surface) {
             vec4 n = spectrum_values(material.ior_n_spectrum, wavelengths_nm);
@@ -186,7 +313,8 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
                 float alpha  = material.roughness;
                 mat3  frame  = normal_frame(normal);
                 vec3  v      = transpose(frame) * view;
-                radiance    += throughput * sun_glint(frame, v, position, alpha, sun_irradiance, material, wavelengths_nm, true);
+                radiance    += throughput * direct_light(conductor_lobe, position, frame, v, alpha, material, wavelengths_nm,
+                                                         sun_irradiance, random_state);
 
                 vec3 m = sample_ggx_visible_normal(v, alpha, random_vec2(random_state));
                 vec3 l = reflect(-v, m);
@@ -195,7 +323,7 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
                 }
                 throughput *= fresnel_conductor(dot(v, m), n, k) * (ggx_masking_shadowing(v, l, alpha) / ggx_masking(v, alpha));
                 direction   = frame * l;
-                sun_counts  = false;
+                lights_count  = false;
             }
 
         } else {
@@ -215,7 +343,8 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
 
             if (!is_smooth) {
                 if (entering) {
-                    radiance += throughput * sun_glint(frame, v, position, alpha, sun_irradiance, material, wavelengths_nm, false);
+                    radiance += throughput * direct_light(dielectric_lobe, position, frame, v, alpha, material, wavelengths_nm,
+                                                          sun_irradiance, random_state);
                 }
                 m = sample_ggx_visible_normal(v, alpha, random_vec2(random_state));
             }
@@ -248,7 +377,7 @@ vec4 path_trace(vec3 origin, vec3 direction, vec4 wavelengths_nm, inout uint ran
                 throughput *= ggx_masking_shadowing(v, l, alpha) / ggx_masking(v, alpha);
             }
             direction  = frame * l;
-            sun_counts = sun_counts && is_smooth;
+            lights_count = lights_count && is_smooth;
         }
 
         // Start the next ray just off the surface, on the side it leaves from.

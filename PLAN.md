@@ -134,11 +134,8 @@ Raw downloads are cached, not committed, unless the license allows it.
     prism's rainbow on the floor) are left out: a path tracer finds them only by hitting the
     0.53° sun at random. Needs light tracing or photon mapping (Phase 6, or sooner if the
     scene wants them).
-  - **Shadow rays treat glass as opaque**, so sunlight doesn't come through the window yet.
-    A flat pane barely moves light, so Phase 4 should let shadow rays through thin smooth
-    dielectrics with their Fresnel transmission and absorption.
-  - **No direct sampling of emitters** (only the sun), so fluorescent tubes light a room
-    noisily. Needed in Phase 4 for the interior.
+  - ~~Shadow rays treat glass as opaque~~ and ~~no direct sampling of emitters~~: both
+    fixed in Phase 4.
   - **Single-scattering microfacets** lose energy at high roughness (rough glass box in a
     furnace: 2% at α = 0.1, 14% at 0.3, 32% at 0.5). Energy compensation (Kulla–Conty) later.
 
@@ -167,11 +164,37 @@ Raw downloads are cached, not committed, unless the license allows it.
   - Optical n, k of diffuse materials is interpolated (their measured reflectance is what
     the renderer should use there).
 
-### 4. The scene
+### 4. The scene (done)
 - Blender model: hospital room (bed, X-ray machine, lead-lined wall section), break room
   (counter, broken microwave, mug of water), window with a view of a radio tower and sun.
 - glTF loader (e.g. cgltf or fastgltf via CPM) mapping material names to the library.
 - **Done when:** the scene renders believably in visible light.
+- Result: `tools/scene/build_scene.py` builds the scene with Blender as a Python module
+  (`bpy`) and saves `res/scenes/first_scene.blend` and `.glb`. Each Blender material names
+  its library material (`ems_material`) and GGX roughness in custom properties, which glTF
+  exports as `extras`; lamps are emitters with a CIE spectrum and a luminance, the sun is a
+  directional light, and the cameras carry a suggested exposure. `gltf_scene.*` loads it
+  with cgltf (Y up becomes Z up), and `visible_material.*` turns each library material into
+  what the renderer draws in visible light: measured reflectance for diffuse materials, n + k
+  for metals (conductors) and clear materials (dielectrics, absorbing 4πk/λ per meter). The
+  path tracer now samples emitting triangles directly (by area times luminance) and lets
+  shadow rays through dielectrics with their Fresnel transmission and absorption, so the sun
+  comes through the window and the fluorescent panels light the rooms. GPU tests check a
+  lamp-lit floor against the analytic view factor and a sunlit floor under a pane against
+  (1 − R)² e^(−αd). `ems-check --scene first --camera <name>` renders a view; the `ems` app
+  opens the scene, with its cameras in the panel. Known limitations:
+  - **Shadow rays ignore refraction**: exact for flat panes, approximate for curved glass
+    (the glass of water casts a plain absorbing shadow, no focusing). Caustics are still
+    missing.
+  - **Emitters are sampled by area**, which converges slowly for very large lamps.
+  - **No tone mapping or auto exposure**: each camera has a fixed EV, and the sunlit views
+    clip where the sun lands (the floor patch, the bright outdoors through the window).
+  - **Simple geometry**: boxes, cylinders and spheres. The microwave has no inside or
+    magnetron yet (Phase 5's 2.45 GHz view wants the leaking cavity), the X-ray machine is a
+    stand, arm, tube housing and detector, and the patient is a few primitives with skin,
+    muscle and bone nested. Bone has no visible data (it is never seen), so it shows grey.
+  - Indirectly lit corners are still grainy at 1000 samples per pixel; a denoiser or
+    better sampling (multiple importance sampling of the BSDF and lights) would help.
 
 ### 5. Visor bands
 - Band selector in the GUI and on the command line, sensor response curves, false color.

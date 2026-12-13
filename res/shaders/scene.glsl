@@ -32,6 +32,14 @@ struct LightingRecord {
     vec4 direction_to_sun; // Normalized, and 1 in w if there is a sun.
     uint sun_spectrum;     // Index in the packed spectra (W m^-2 nm^-1).
     uint sky_spectrum;     // Index in the packed spectra (W m^-2 sr^-1 nm^-1).
-    uint padding0;
-    uint padding1;
+    uint emitter_count;    // How many emitting triangles there are to sample.
+    uint padding;
+};
+
+// An emitting triangle in world space (`ltb::ems::EmitterRecord`), counterclockwise seen
+// from the side that emits.
+struct EmitterRecord {
+    vec4 p0_cdf;         // w: cumulative probability up to and including this one.
+    vec4 p1_probability; // w: the probability of picking this one.
+    vec4 p2_material;    // w: the material index.
 };

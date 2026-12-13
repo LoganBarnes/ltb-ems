@@ -132,6 +132,32 @@ TEST( OrbitCameraTest, ZoomScalesTheDistanceWithinLimits )
     EXPECT_EQ( zoom( camera, -1000.0F ).distance, 100.0F );
 }
 
+TEST( CameraViewTest, TurnKeepsTheEyeAndTurnsAroundIt )
+{
+    auto const view = CameraView{ .eye = { 1.0F, 2.0F, 1.5F }, .look_at = { 1.0F, 5.0F, 1.5F } };
+
+    // Looking along +y, a quarter turn to the left looks along -x.
+    auto const left = turn( view, { glm::half_pi< float32 >( ), 0.0F } );
+    EXPECT_EQ( left.eye, view.eye );
+    auto const forward = glm::normalize( left.look_at - left.eye );
+    EXPECT_NEAR( forward.x, -1.0F, 1e-5F );
+    EXPECT_NEAR( forward.y, 0.0F, 1e-5F );
+    EXPECT_NEAR( forward.z, 0.0F, 1e-5F );
+
+    // Turning far up stops just short of straight up.
+    auto const up = glm::normalize( turn( view, { 0.0F, 10.0F } ).look_at - view.eye );
+    EXPECT_GT( up.z, 0.999F );
+    EXPECT_LT( up.z, 1.0F );
+}
+
+TEST( CameraViewTest, ZoomScalesTheFieldOfViewWithinLimits )
+{
+    auto const view = CameraView{ .fov_y = glm::radians( 50.0F ) };
+    EXPECT_NEAR( zoom( view, 1.0F ).fov_y, glm::radians( 45.0F ), 1e-5F );
+    EXPECT_NEAR( zoom( view, 100.0F ).fov_y, glm::radians( 10.0F ), 1e-5F );
+    EXPECT_NEAR( zoom( view, -100.0F ).fov_y, glm::radians( 100.0F ), 1e-5F );
+}
+
 TEST( RenderSettingsTest, AnyChangeMakesThemDifferent )
 {
     auto const settings = RenderSettings{ };

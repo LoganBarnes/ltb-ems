@@ -6,6 +6,7 @@
 // reported no validation errors, and optionally saves the image.
 
 // project
+#include "ltb/ems/gltf_scene.hpp"
 #include "ltb/ems/image_io.hpp"
 #include "ltb/ems/renderer.hpp"
 #include "ltb/ems/test_scene.hpp"
@@ -35,8 +36,9 @@ struct CheckOptions
     uint32     sample_count = 64U;
     ViewMode   view_mode    = ViewMode::Shaded;
 
-    /// \brief The camera's exposure value at ISO 100.
-    float32 exposure_ev100 = RenderSettings{ }.exposure_ev100;
+    /// \brief The camera's exposure value at ISO 100. Without one, the scene camera's, or
+    ///        else `RenderSettings`'s default.
+    std::optional< float32 > exposure_ev100 = std::nullopt;
 
     /// \brief The camera's angle around the scene, in degrees.
     float32 yaw_degrees = 30.0F;
@@ -46,6 +48,14 @@ struct CheckOptions
 
     /// \brief The camera's distance from the scene's center in meters.
     float32 distance = OrbitCamera{ }.distance;
+
+    /// \brief "test" (the built-in test scene), "first" (res/scenes/first_scene.glb) or a
+    ///        glTF file.
+    std::string scene = "test";
+
+    /// \brief The scene file's camera to look through (its first, if empty). Scene files
+    ///        ignore the orbit options.
+    std::string camera = { };
 
     std::optional< std::filesystem::path > screenshot = std::nullopt;
 };
@@ -67,6 +77,50 @@ auto count_distinct_colors( std::vector< uint8 > const& rgba ) -> size_t
         .size( );
 }
 
+auto load_scene( CheckOptions const& options, StandardSpectra const& spectra )
+    -> utils::Result< LoadedScene >
+{
+    if ( options.scene == "test" )
+    {
+        LTB_CHECK( auto scene, test_scene( spectra ) );
+        return LoadedScene{ .scene = std::move( scene ) };
+    }
+    LTB_CHECK( auto const library, load_material_library( ) );
+    auto const file
+        = options.scene == "first" ? first_scene_path( ) : std::filesystem::path{ options.scene };
+    return load_gltf_scene( file, spectra, library );
+}
+
+auto choose_view( CheckOptions const& options, LoadedScene const& loaded )
+    -> utils::Result< NamedView >
+{
+    if ( loaded.views.empty( ) )
+    {
+        auto camera     = OrbitCamera{ };
+        camera.yaw      = glm::radians( options.yaw_degrees );
+        camera.pitch    = glm::radians( options.pitch_degrees );
+        camera.distance = options.distance;
+        return NamedView{ .name = "orbit", .view = to_view( camera ) };
+    }
+    if ( options.camera.empty( ) )
+    {
+        return loaded.views.front( );
+    }
+    auto const found = std::ranges::find( loaded.views, options.camera, &NamedView::name );
+    if ( found == loaded.views.end( ) )
+    {
+        auto names = loaded.views | std::views::transform( &NamedView::name )
+                   | std::views::join_with( std::string_view{ ", " } )
+                   | std::ranges::to< std::string >( );
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "The scene has no camera '{}' (it has {})",
+            options.camera,
+            names
+        );
+    }
+    return *found;
+}
+
 auto run_check( CheckOptions const& options ) -> utils::Result< void >
 {
     auto gpu_settings = vlk::objs::VulkanGpuSettings{ };
@@ -83,21 +137,19 @@ auto run_check( CheckOptions const& options ) -> utils::Result< void >
 
     LTB_CHECK( auto const command_pool, vlk::CommandPool::create( gpu.device( ) ) );
     LTB_CHECK( auto const spectra, load_standard_spectra( ) );
-    LTB_CHECK( auto const scene, test_scene( spectra ) );
+    LTB_CHECK( auto const loaded, load_scene( options, spectra ) );
     LTB_CHECK(
         auto renderer,
-        Renderer::create( gpu, command_pool, queue, scene, spectra.cie_1931, options.size )
+        Renderer::create( gpu, command_pool, queue, loaded.scene, spectra.cie_1931, options.size )
     );
-
-    auto camera     = OrbitCamera{ };
-    camera.yaw      = glm::radians( options.yaw_degrees );
-    camera.pitch    = glm::radians( options.pitch_degrees );
-    camera.distance = options.distance;
+    LTB_CHECK( auto const camera, choose_view( options, loaded ) );
 
     auto const settings = RenderSettings{
-        .view           = to_view( camera ),
+        .view           = camera.view,
         .mode           = options.view_mode,
-        .exposure_ev100 = options.exposure_ev100,
+        .exposure_ev100 = options.exposure_ev100.value_or(
+            camera.exposure_ev100.value_or( RenderSettings{ }.exposure_ev100 )
+        ),
     };
     LTB_CHECK(
         auto const pixels,
@@ -162,9 +214,11 @@ auto parse_options( int32 const argc, char const* const* const argv )
         ( "height", "Image height in pixels", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.size.y ) ) )
         ( "samples", "Samples per pixel", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.sample_count ) ) )
         ( "view", "What to show: shaded, normals or depth", cxxopts::value< std::string >( )->default_value( "shaded" ) )
-        ( "ev", "Exposure value at ISO 100 (15 suits a sunny day)", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.exposure_ev100 ) ) )
+        ( "ev", "Exposure value at ISO 100 (default: the scene camera's, or 15, which suits a sunny day)", cxxopts::value< float32 >( ) )
         ( "yaw", "Camera angle around the scene in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.yaw_degrees ) ) )
         ( "pitch", "Camera angle above the horizon in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.pitch_degrees ) ) )
+        ( "scene", "test (built-in), first (res/scenes/first_scene.glb) or a glTF file", cxxopts::value< std::string >( )->default_value( defaults.scene ) )
+        ( "camera", "The scene file's camera to look through (default: its first)", cxxopts::value< std::string >( )->default_value( "" ) )
         ( "distance", "Camera distance from the scene's center in meters", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.distance ) ) )
         ( "screenshot", "Write the image to this PNG file", cxxopts::value< std::string >( ) )
         ( "h,help", "Print usage" );
@@ -182,11 +236,16 @@ auto parse_options( int32 const argc, char const* const* const argv )
 
         auto options = defaults;
         options.size = { result[ "width" ].as< uint32 >( ), result[ "height" ].as< uint32 >( ) };
-        options.sample_count   = result[ "samples" ].as< uint32 >( );
-        options.yaw_degrees    = result[ "yaw" ].as< float32 >( );
-        options.pitch_degrees  = result[ "pitch" ].as< float32 >( );
-        options.distance       = result[ "distance" ].as< float32 >( );
-        options.exposure_ev100 = result[ "ev" ].as< float32 >( );
+        options.sample_count  = result[ "samples" ].as< uint32 >( );
+        options.yaw_degrees   = result[ "yaw" ].as< float32 >( );
+        options.pitch_degrees = result[ "pitch" ].as< float32 >( );
+        options.distance      = result[ "distance" ].as< float32 >( );
+        options.scene         = result[ "scene" ].as< std::string >( );
+        options.camera        = result[ "camera" ].as< std::string >( );
+        if ( result.count( "ev" ) > 0U )
+        {
+            options.exposure_ev100 = result[ "ev" ].as< float32 >( );
+        }
         LTB_CHECK( options.view_mode, parse_view_mode( result[ "view" ].as< std::string >( ) ) );
         if ( result.count( "screenshot" ) > 0U )
         {

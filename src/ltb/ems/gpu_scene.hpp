@@ -34,6 +34,7 @@ public:
         Materials,
         Spectra,
         LightingRange,
+        Emitters,
         RangeCount,
     };
 

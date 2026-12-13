@@ -49,6 +49,7 @@ auto create_scene_buffer( vlk::objs::VulkanGpu const& gpu, PackedScene const& pa
     vlk::append_memory_size( layout, { std::span{ packed.materials }.size_bytes( ), alignment } );
     vlk::append_memory_size( layout, { std::span{ packed.spectra }.size_bytes( ), alignment } );
     vlk::append_memory_size( layout, { sizeof( LightingRecord ), alignment } );
+    vlk::append_memory_size( layout, { std::span{ packed.emitters }.size_bytes( ), alignment } );
 
     LTB_CHECK(
         auto buffer,
@@ -73,6 +74,7 @@ auto create_scene_buffer( vlk::objs::VulkanGpu const& gpu, PackedScene const& pa
     copy_into( buffer, GpuScene::Materials, packed.materials );
     copy_into( buffer, GpuScene::Spectra, packed.spectra );
     copy_into( buffer, GpuScene::LightingRange, std::array{ packed.lighting } );
+    copy_into( buffer, GpuScene::Emitters, packed.emitters );
 
     return buffer;
 }

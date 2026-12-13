@@ -3,11 +3,12 @@
 A physically based spectral path tracer (C++23, Vulkan ray tracing) that shows how a scene looks
 through different bands of the electromagnetic spectrum. Goals are in `VISION.md`; the phased
 plan, decisions and data sources are in `PLAN.md`. Coding priorities and rules are in
-`CODE_GOALS.md`; follow them. Phases 0-3 are done: a visible-light spectral path tracer
+`CODE_GOALS.md`; follow them. Phases 0-4 are done: a visible-light spectral path tracer
 (hero wavelengths, CIE XYZ) with Lambertian, conductor and dielectric surfaces (GGX
 roughness, Beer-Lambert absorption, Sellmeier dispersion) and emitters, under ASTM G173
-daylight, and a material library with n + ik from X-rays to radio. Phase 4 (the Blender
-scene) is next; PLAN.md lists each phase's known limitations.
+daylight; a material library with n + ik from X-rays to radio; and the first scene (hospital
+room, break room, window), authored in Blender and loaded from glTF. Phase 5 (the visor
+bands) is next; PLAN.md lists each phase's known limitations.
 
 ## Build
 
@@ -52,10 +53,14 @@ ctest --test-dir cmake-build-default -C Debug
 ```
 
 - `ems-check` options: `--width`, `--height`, `--samples`, `--view shaded|normals|depth`, `--ev`,
-  `--yaw`, `--pitch` (degrees), `--distance` (meters), `--screenshot <png>`. Open the PNG to look
-  at the result. A few hundred samples give a clean 640x480 image in well under a second.
-- `ems`: drag with the left mouse button to turn the camera, scroll to zoom. The panel picks the
-  view and caps the samples per pixel.
+  `--scene test|first|<glb>` (default `test`, the built-in test scene), `--camera <name>` (a
+  scene file's camera: "Break room", "Hospital room", "Window view", "Counter"), `--yaw`,
+  `--pitch` (degrees) and `--distance` (meters) for the orbit camera of the test scene,
+  `--screenshot <png>`. `--ev` defaults to the scene camera's exposure. Open the PNG to look
+  at the result. The test scene is clean at a few hundred samples; the first scene's rooms
+  want ~1000.
+- `ems`: shows the first scene. The panel picks the camera (and its exposure), the view and
+  the sample cap; drag with the left mouse button to look around, scroll to zoom.
 - Debug builds load the validation layer. `ValidationErrorSink` collects error-level
   `Validation Layer: ...` messages: `ems-check` fails on any, and the GPU tests fail the test
   that logged them. Debug-level validation messages are informational.
@@ -82,6 +87,9 @@ ctest --test-dir cmake-build-default -C Debug
     aluminum, rough gold, green glass and an SF11 prism.
   - `material_data.*` the material library (`res/materials`): n + ik and reflectance tables
     with per-sample provenance (`DataKind`), log-wavelength interpolation.
+  - `visible_material.*` a library material as the renderer's visible-light `Material`.
+  - `gltf_scene.*` loads glTF scenes (cgltf): materials from `extras`, Y up to Z up, the sun
+    from a directional light, cameras.
   - `validation_errors.*` spdlog sink that collects validation errors.
   - `gpu_commands.*` one-shot command submission and host-mapped buffers.
   - `image_io.*` PNG writing (stb).
@@ -102,6 +110,12 @@ ctest --test-dir cmake-build-default -C Debug
   not committed). Material definitions and their sources are in
   `tools/materials/materials_pipeline/materials.py`; `res/materials/README.md` is the
   generated per-band summary. Don't edit the generated files.
+- `res/scenes/` the scenes, `first_scene.blend` and `.glb`, built by
+  `tools/scene/build_scene.py` (`uv run python build_scene.py` in that directory; Blender as
+  the `bpy` module, which needs Python 3.11). It documents the custom properties the loader
+  reads (`ems_material`, `ems_roughness`, `ems_emitter_spectrum`, `ems_luminance_cd_m2`, and
+  `ems_exposure_ev100` on cameras). After editing the .blend in Blender, `--export-only`
+  re-exports it; running without it rebuilds the .blend from the script.
 
 ## Things that are easy to get wrong
 
@@ -123,8 +137,14 @@ ctest --test-dir cmake-build-default -C Debug
   tell a ray entering a surface from one leaving (refraction, absorption, emission).
 - After a ray refracts through a dispersive material only the hero wavelength goes on (its
   throughput times 4, the others zero).
-- The sun's disk (0.53°) only counts on paths that have been perfectly specular since the
-  camera; everywhere else the sun is sampled directly. So sun caustics are missing.
+- Lights (the sun's 0.53° disk and emitters) only count when hit on paths that have been
+  perfectly specular since the camera; everywhere else they are sampled directly
+  (`direct_light` in `scene.rgen`: the sun, plus one point on an emitting triangle from
+  `PackedScene::emitters`). So caustics are missing. Shadow rays pass through dielectrics
+  (Fresnel transmission and absorption, no bending).
+- glTF is Y up and the renderer Z up: the loader maps (x, y, z) to (x, -z, y), which keeps
+  the winding. In `build_scene.py` set a camera's `sensor_fit` before its `angle`, or the
+  exported field of view is wrong.
 - Material files cover 10 pm to 10 m (wavelengths in nm, so 0.01 to 1e10). Never render
   with `DataKind::Interpolated` values; for diffuse materials in the optical bands use the
   measured reflectance, not n + ik. The required-wavelength lists in
