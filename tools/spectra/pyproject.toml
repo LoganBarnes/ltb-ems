@@ -1,0 +1,9 @@
+[project]
+name = "ltb-ems-spectra"
+version = "0.1.0"
+description = "Generates the spectral tables (color matching functions, illuminants, reflectances) the renderer loads"
+requires-python = ">=3.11"
+dependencies = [
+    "colour-science>=0.4.6",
+    "numpy>=2.0",
+]

@@ -22,9 +22,9 @@ namespace ltb::ems
 {
 
 /// \brief Path traces a scene progressively: each trace adds one sample per pixel to an
-///        accumulation image and writes the running average to a display image that a
-///        window can draw or the host can read back. Used by both the windowed app and the
-///        headless check, so they always render the same thing.
+///        accumulation image (CIE XYZ for the shaded view) and writes the running average to
+///        a display image (sRGB) that a window can draw or the host can read back. Used by both the
+///        windowed app and the headless check, so they always render the same thing.
 ///
 /// Accumulated samples are discarded when the settings or the size change. Both images stay
 /// in `image_layout` for their whole life.
@@ -35,15 +35,17 @@ public:
     static constexpr auto display_format      = vk::Format::eR8G8B8A8Unorm;
     static constexpr auto image_layout        = vk::ImageLayout::eGeneral;
 
-    /// \brief Uploads `scene`, builds its acceleration structures on `queue` (with command
-    ///        buffers from `command_pool`) and creates images of `size` pixels. `gpu` must
-    ///        have been created with `vlk::enable_ray_tracing`.
+    /// \brief Uploads `scene` with the color matching functions that turn its light into
+    ///        color, builds its acceleration structures on `queue` (with command buffers from
+    ///        `command_pool`) and creates images of `size` pixels. `gpu` must have been
+    ///        created with `vlk::enable_ray_tracing`.
     static auto create(
-        vlk::objs::VulkanGpu const& gpu,
-        vlk::CommandPool const&     command_pool,
-        vk::Queue                   queue,
-        Scene const&                scene,
-        glm::uvec2                  size
+        vlk::objs::VulkanGpu const&   gpu,
+        vlk::CommandPool const&       command_pool,
+        vk::Queue                     queue,
+        Scene const&                  scene,
+        ColorMatchingFunctions const& cmfs,
+        glm::uvec2                    size
     ) -> utils::Result< Renderer >;
 
     /// \brief Replaces the images with ones of `size` pixels (if it is a different size),

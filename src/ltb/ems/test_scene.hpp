@@ -5,6 +5,7 @@
 
 // project
 #include "ltb/ems/scene.hpp"
+#include "ltb/ems/spectral_data.hpp"
 
 namespace ltb::ems
 {
@@ -19,8 +20,8 @@ auto unit_box_mesh( ) -> TriangleMesh;
 auto box_on_floor( glm::vec2 position, glm::vec3 size, float32 turn_degrees ) -> glm::mat4;
 
 /// \brief The placeholder scene used until the Blender scene of Phase 4: a floor (the first
-///        instance) and colored boxes standing on it, one of them a mirror.
-[[nodiscard( "Const computation" )]]
-auto test_scene( ) -> Scene;
+///        instance) and boxes standing on it, colored with measured ColorChecker reflectances,
+///        one of them a mirror, in daylight.
+auto test_scene( StandardSpectra const& spectra ) -> utils::Result< Scene >;
 
 } // namespace ltb::ems

@@ -35,6 +35,9 @@ struct CheckOptions
     uint32     sample_count = 64U;
     ViewMode   view_mode    = ViewMode::Shaded;
 
+    /// \brief The camera's exposure value at ISO 100.
+    float32 exposure_ev100 = RenderSettings{ }.exposure_ev100;
+
     /// \brief The camera's angle around the scene, in degrees.
     float32 yaw_degrees = 30.0F;
 
@@ -73,15 +76,21 @@ auto run_check( CheckOptions const& options ) -> utils::Result< void >
     auto const queue = queues.at( vlk::QueueType::Graphics );
 
     LTB_CHECK( auto const command_pool, vlk::CommandPool::create( gpu.device( ) ) );
+    LTB_CHECK( auto const spectra, load_standard_spectra( ) );
+    LTB_CHECK( auto const scene, test_scene( spectra ) );
     LTB_CHECK(
         auto renderer,
-        Renderer::create( gpu, command_pool, queue, test_scene( ), options.size )
+        Renderer::create( gpu, command_pool, queue, scene, spectra.cie_1931, options.size )
     );
 
     auto camera = OrbitCamera{ };
     camera.yaw  = glm::radians( options.yaw_degrees );
 
-    auto const settings = RenderSettings{ .view = to_view( camera ), .mode = options.view_mode };
+    auto const settings = RenderSettings{
+        .view           = to_view( camera ),
+        .mode           = options.view_mode,
+        .exposure_ev100 = options.exposure_ev100,
+    };
     LTB_CHECK(
         auto const pixels,
         renderer.render_and_read_pixels( gpu, command_pool, queue, settings, options.sample_count )
@@ -145,6 +154,7 @@ auto parse_options( int32 const argc, char const* const* const argv )
         ( "height", "Image height in pixels", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.size.y ) ) )
         ( "samples", "Samples per pixel", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.sample_count ) ) )
         ( "view", "What to show: shaded, normals or depth", cxxopts::value< std::string >( )->default_value( "shaded" ) )
+        ( "ev", "Exposure value at ISO 100 (15 suits a sunny day)", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.exposure_ev100 ) ) )
         ( "yaw", "Camera angle around the scene in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.yaw_degrees ) ) )
         ( "screenshot", "Write the image to this PNG file", cxxopts::value< std::string >( ) )
         ( "h,help", "Print usage" );
@@ -162,8 +172,9 @@ auto parse_options( int32 const argc, char const* const* const argv )
 
         auto options = defaults;
         options.size = { result[ "width" ].as< uint32 >( ), result[ "height" ].as< uint32 >( ) };
-        options.sample_count = result[ "samples" ].as< uint32 >( );
-        options.yaw_degrees  = result[ "yaw" ].as< float32 >( );
+        options.sample_count   = result[ "samples" ].as< uint32 >( );
+        options.yaw_degrees    = result[ "yaw" ].as< float32 >( );
+        options.exposure_ev100 = result[ "ev" ].as< float32 >( );
         LTB_CHECK( options.view_mode, parse_view_mode( result[ "view" ].as< std::string >( ) ) );
         if ( result.count( "screenshot" ) > 0U )
         {

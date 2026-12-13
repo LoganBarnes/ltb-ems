@@ -70,14 +70,20 @@ auto make_trace_constants(
                           / static_cast< float32 >( image_size.y );
 
     return {
-        .eye                = glm::vec4( view.eye, 1.0F ),
-        .forward            = glm::vec4( forward, 0.0F ),
-        .right              = glm::vec4( right * half_width, 0.0F ),
-        .up                 = glm::vec4( up * half_height, 0.0F ),
-        .direction_to_light = glm::vec4( glm::normalize( settings.direction_to_light ), 0.0F ),
-        .view_mode          = static_cast< uint32 >( settings.mode ),
-        .sample_index       = sample_index,
+        .eye            = glm::vec4( view.eye, 1.0F ),
+        .forward        = glm::vec4( forward, 0.0F ),
+        .right          = glm::vec4( right * half_width, 0.0F ),
+        .up             = glm::vec4( up * half_height, 0.0F ),
+        .view_mode      = static_cast< uint32 >( settings.mode ),
+        .sample_index   = sample_index,
+        .exposure_scale = exposure_scale( settings.exposure_ev100 ),
     };
+}
+
+auto exposure_scale( float32 const exposure_ev100 ) -> float32
+{
+    constexpr auto saturation_factor = 1.2F;
+    return 1.0F / ( saturation_factor * std::exp2( exposure_ev100 ) );
 }
 
 } // namespace ltb::ems

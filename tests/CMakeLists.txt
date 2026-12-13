@@ -34,6 +34,11 @@ function( ltb_ems_add_test_suite directory label )
     PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/${directory}
   )
+  target_compile_definitions(
+    ${target}
+    PRIVATE
+    LTB_EMS_TEST_DATA_DIR="${CMAKE_CURRENT_LIST_DIR}/data"
+  )
   gtest_discover_tests(
     ${target}
     PROPERTIES

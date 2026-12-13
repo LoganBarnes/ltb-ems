@@ -9,5 +9,16 @@ struct InstanceRecord {
 };
 
 struct MaterialRecord {
-    vec4 albedo_reflectivity; // RGB albedo, and the reflectivity in w.
+    uint  albedo_spectrum; // Index in the packed spectra.
+    float reflectivity;    // The fraction of reflections that are mirror-like.
+    uint  padding0;
+    uint  padding1;
+};
+
+struct LightingRecord {
+    vec4 direction_to_sun; // Normalized, and 1 in w if there is a sun.
+    uint sun_spectrum;     // Index in the packed spectra (W m^-2 nm^-1).
+    uint sky_spectrum;     // Index in the packed spectra (W m^-2 sr^-1 nm^-1).
+    uint padding0;
+    uint padding1;
 };

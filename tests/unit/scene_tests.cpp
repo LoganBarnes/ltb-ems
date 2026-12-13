@@ -38,7 +38,7 @@ auto two_mesh_scene( ) -> Scene
         .meshes    = { triangle( ), quad( ) },
         .materials = {
             { .name = "grey" },
-            { .name = "mirror", .albedo = { 0.9F, 0.8F, 0.7F }, .reflectivity = 0.5F },
+            { .name = "mirror", .albedo = { .wavelengths_nm = { 400.0F, 700.0F }, .values = { 0.2F, 0.8F } }, .reflectivity = 0.5F },
         },
         .instances = {
             { .mesh = 1U, .material = 0U },
@@ -46,6 +46,24 @@ auto two_mesh_scene( ) -> Scene
             { .mesh = 1U, .material = 1U },
         },
     };
+}
+
+/// \brief Color matching functions that are easy to recognize once packed.
+auto pack( Scene const& scene ) -> PackedScene
+{
+    return pack_scene(
+        scene,
+        constant_spectrum( 1.0F ),
+        constant_spectrum( 2.0F ),
+        constant_spectrum( 3.0F )
+    );
+}
+
+/// \brief The packed values of spectrum `index`.
+auto packed_spectrum( PackedScene const& packed, uint32 const index ) -> std::vector< float32 >
+{
+    auto const first = packed.spectra.begin( ) + ( index * visible_grid.count );
+    return { first, first + visible_grid.count };
 }
 
 auto error_of( Scene const& scene ) -> std::string
@@ -104,7 +122,7 @@ TEST( SceneTest, RejectsAMeshWithAPartialTriangle )
 
 TEST( SceneTest, PacksMeshesOneAfterAnother )
 {
-    auto const packed = pack_scene( two_mesh_scene( ) );
+    auto const packed = pack( two_mesh_scene( ) );
 
     ASSERT_EQ( packed.meshes.size( ), 2U );
     EXPECT_EQ( packed.positions.size( ), 7U );
@@ -127,7 +145,7 @@ TEST( SceneTest, PacksMeshesOneAfterAnother )
 
 TEST( SceneTest, PacksAnInstanceRecordForEachInstance )
 {
-    auto const packed = pack_scene( two_mesh_scene( ) );
+    auto const packed = pack( two_mesh_scene( ) );
 
     ASSERT_EQ( packed.instances.size( ), 3U );
 
@@ -143,12 +161,74 @@ TEST( SceneTest, PacksAnInstanceRecordForEachInstance )
     EXPECT_EQ( packed.instances[ 2 ].material, 1U );
 }
 
-TEST( SceneTest, PacksMaterialsWithTheirReflectivity )
+TEST( SceneTest, RejectsAnInvalidSpectrum )
 {
-    auto const packed = pack_scene( two_mesh_scene( ) );
+    auto scene                         = two_mesh_scene( );
+    scene.materials[ 1 ].albedo.values = { 0.5F };
+    EXPECT_NE( error_of( scene ).find( "albedo of material 'mirror'" ), std::string::npos )
+        << error_of( scene );
+
+    scene                                  = two_mesh_scene( );
+    scene.lighting.sky_radiance_w_m2_sr_nm = { };
+    EXPECT_NE( error_of( scene ).find( "sky radiance" ), std::string::npos ) << error_of( scene );
+}
+
+TEST( SceneTest, RejectsASunWithNoDirection )
+{
+    auto scene         = two_mesh_scene( );
+    scene.lighting.sun = Sun{ .direction_to_sun = { 0.0F, 0.0F, 0.0F } };
+    EXPECT_NE( error_of( scene ).find( "direction to the sun" ), std::string::npos )
+        << error_of( scene );
+}
+
+TEST( SceneTest, PacksTheColorMatchingFunctionsFirst )
+{
+    auto const packed = pack( two_mesh_scene( ) );
+
+    ASSERT_EQ( packed.spectra.size( ) % visible_grid.count, 0U );
+    EXPECT_EQ( packed_spectrum( packed, XBarSpectrum ).front( ), 1.0F );
+    EXPECT_EQ( packed_spectrum( packed, YBarSpectrum ).back( ), 2.0F );
+    EXPECT_EQ( packed_spectrum( packed, ZBarSpectrum ).front( ), 3.0F );
+}
+
+TEST( SceneTest, PacksMaterialsWithTheirSpectra )
+{
+    auto const packed = pack( two_mesh_scene( ) );
 
     ASSERT_EQ( packed.materials.size( ), 2U );
-    EXPECT_EQ( packed.materials[ 1 ].albedo_reflectivity, ( glm::vec4{ 0.9F, 0.8F, 0.7F, 0.5F } ) );
+    EXPECT_EQ( packed.materials[ 1 ].reflectivity, 0.5F );
+
+    // Sampled every nanometer from 380 nm: 400 nm is the 21st value, 700 nm the 321st.
+    auto const albedo = packed_spectrum( packed, packed.materials[ 1 ].albedo_spectrum );
+    EXPECT_FLOAT_EQ( albedo[ 20 ], 0.2F );
+    EXPECT_FLOAT_EQ( albedo[ 170 ], 0.5F );
+    EXPECT_FLOAT_EQ( albedo[ 320 ], 0.8F );
+
+    EXPECT_FLOAT_EQ(
+        packed_spectrum( packed, packed.materials[ 0 ].albedo_spectrum )[ 100 ],
+        0.8F
+    );
+}
+
+TEST( SceneTest, PacksTheLighting )
+{
+    auto scene                             = two_mesh_scene( );
+    scene.lighting.sky_radiance_w_m2_sr_nm = constant_spectrum( 0.25F );
+
+    auto const no_sun = pack( scene );
+    EXPECT_EQ( no_sun.lighting.direction_to_sun.w, 0.0F );
+    EXPECT_EQ( no_sun.lighting.sky_spectrum, SkySpectrum );
+    EXPECT_EQ( no_sun.lighting.sun_spectrum, SunSpectrum );
+    EXPECT_EQ( packed_spectrum( no_sun, SkySpectrum )[ 7 ], 0.25F );
+    EXPECT_EQ( packed_spectrum( no_sun, SunSpectrum )[ 7 ], 0.0F );
+
+    scene.lighting.sun = Sun{
+        .direction_to_sun   = { 0.0F, 3.0F, 4.0F },
+        .irradiance_w_m2_nm = constant_spectrum( 1.5F )
+    };
+    auto const sun = pack( scene );
+    EXPECT_EQ( sun.lighting.direction_to_sun, ( glm::vec4{ 0.0F, 0.6F, 0.8F, 1.0F } ) );
+    EXPECT_EQ( packed_spectrum( sun, SunSpectrum )[ 7 ], 1.5F );
 }
 
 } // namespace

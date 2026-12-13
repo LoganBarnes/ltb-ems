@@ -61,10 +61,32 @@ auto settings_with( ViewMode const mode ) -> RenderSettings
 class RendererTest : public RayTracingGpuTest
 {
 protected:
-    auto create_renderer( Scene const& scene = test_scene( ), glm::uvec2 const size = image_size )
+    void SetUp( ) override
+    {
+        RayTracingGpuTest::SetUp( );
+        if ( IsSkipped( ) || HasFatalFailure( ) )
+        {
+            return;
+        }
+        auto spectra = load_standard_spectra( );
+        ASSERT_TRUE( spectra.has_value( ) ) << spectra.error( ).error_message( );
+        spectra_.emplace( std::move( spectra.value( ) ) );
+
+        auto scene = test_scene( spectra_.value( ) );
+        ASSERT_TRUE( scene.has_value( ) ) << scene.error( ).error_message( );
+        test_scene_.emplace( std::move( scene.value( ) ) );
+    }
+
+    auto create_renderer( glm::uvec2 const size = image_size ) -> utils::Result< Renderer >
+    {
+        return create_renderer( test_scene_.value( ), size );
+    }
+
+    auto create_renderer( Scene const& scene, glm::uvec2 const size = image_size )
         -> utils::Result< Renderer >
     {
-        return Renderer::create( gpu( ), command_pool( ), queue( ), scene, size );
+        return Renderer::
+            create( gpu( ), command_pool( ), queue( ), scene, spectra_->cie_1931, size );
     }
 
     auto render( Renderer& renderer, RenderSettings const& settings, uint32 const samples )
@@ -76,6 +98,10 @@ protected:
         EXPECT_TRUE( pixels.has_value( ) ) << pixels.error( ).error_message( );
         return pixels.value_or( std::vector< uint8 >{ } );
     }
+
+private:
+    std::optional< StandardSpectra > spectra_    = std::nullopt;
+    std::optional< Scene >           test_scene_ = std::nullopt;
 };
 
 TEST_F( RendererTest, RendersTheTestScene )
@@ -99,7 +125,7 @@ TEST_F( RendererTest, RendersTheTestScene )
 
 TEST_F( RendererTest, RejectsAnEmptyImage )
 {
-    auto const renderer = create_renderer( test_scene( ), { 0U, 48U } );
+    auto const renderer = create_renderer( { 0U, 48U } );
     ASSERT_FALSE( renderer.has_value( ) );
     EXPECT_NE( renderer.error( ).error_message( ).find( "at least 1x1 pixels" ), std::string::npos )
         << renderer.error( ).error_message( );

@@ -17,4 +17,4 @@ __pycache__/
 .venv/
 
 # Cached material data downloads
-/tools/materials/cache/
+/tools/*/cache/

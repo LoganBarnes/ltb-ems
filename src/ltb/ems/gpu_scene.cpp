@@ -9,6 +9,7 @@
 #include "ltb/vlk/device_memory_utils.hpp"
 
 // standard
+#include <array>
 #include <cstring>
 #include <ranges>
 #include <span>
@@ -46,6 +47,8 @@ auto create_scene_buffer( vlk::objs::VulkanGpu const& gpu, PackedScene const& pa
     vlk::append_memory_size( layout, { std::span{ packed.indices }.size_bytes( ), alignment } );
     vlk::append_memory_size( layout, { std::span{ packed.instances }.size_bytes( ), alignment } );
     vlk::append_memory_size( layout, { std::span{ packed.materials }.size_bytes( ), alignment } );
+    vlk::append_memory_size( layout, { std::span{ packed.spectra }.size_bytes( ), alignment } );
+    vlk::append_memory_size( layout, { sizeof( LightingRecord ), alignment } );
 
     LTB_CHECK(
         auto buffer,
@@ -68,6 +71,8 @@ auto create_scene_buffer( vlk::objs::VulkanGpu const& gpu, PackedScene const& pa
     copy_into( buffer, GpuScene::Indices, packed.indices );
     copy_into( buffer, GpuScene::Instances, packed.instances );
     copy_into( buffer, GpuScene::Materials, packed.materials );
+    copy_into( buffer, GpuScene::Spectra, packed.spectra );
+    copy_into( buffer, GpuScene::LightingRange, std::array{ packed.lighting } );
 
     return buffer;
 }
@@ -104,16 +109,17 @@ GpuScene::GpuScene(
 }
 
 auto GpuScene::create(
-    vlk::objs::VulkanGpu const& gpu,
-    vlk::CommandPool const&     command_pool,
-    vk::Queue const             queue,
-    Scene const&                scene
+    vlk::objs::VulkanGpu const&   gpu,
+    vlk::CommandPool const&       command_pool,
+    vk::Queue const               queue,
+    Scene const&                  scene,
+    ColorMatchingFunctions const& cmfs
 ) -> utils::Result< GpuScene >
 {
     LTB_CHECK( validate_scene( scene ) );
     LTB_CHECK( auto const functions, vlk::RayTracingFunctions::create( gpu.device( ) ) );
 
-    auto const packed = pack_scene( scene );
+    auto const packed = pack_scene( scene, cmfs.x_bar, cmfs.y_bar, cmfs.z_bar );
     LTB_CHECK( auto buffer, create_scene_buffer( gpu, packed ) );
 
     auto const  address     = vlk::buffer_device_address( gpu.device( ), buffer.buffer( ) );

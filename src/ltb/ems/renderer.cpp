@@ -28,6 +28,8 @@ enum Binding : uint32
     IndicesBinding      = 4U,
     InstancesBinding    = 5U,
     MaterialsBinding    = 6U,
+    SpectraBinding      = 7U,
+    LightingBinding     = 8U,
 };
 
 constexpr auto display_bytes_per_pixel = vk::DeviceSize{ 4U };
@@ -74,7 +76,9 @@ auto create_pipeline( vlk::objs::VulkanGpu const& gpu, vlk::RayTracingFunctions 
                 binding( PositionsBinding, eStorageBuffer, eClosestHitKHR ),
                 binding( IndicesBinding, eStorageBuffer, eClosestHitKHR ),
                 binding( InstancesBinding, eStorageBuffer, eClosestHitKHR ),
-                binding( MaterialsBinding, eStorageBuffer, eClosestHitKHR ),
+                binding( MaterialsBinding, eStorageBuffer, eRaygenKHR ),
+                binding( SpectraBinding, eStorageBuffer, eRaygenKHR ),
+                binding( LightingBinding, eStorageBuffer, eRaygenKHR ),
             },
             .uniform_push_constants = {
                 vk::PushConstantRange{ }
@@ -115,6 +119,8 @@ auto write_scene_descriptors(
     auto const indices_info   = scene.buffer_info( GpuScene::Indices );
     auto const instances_info = scene.buffer_info( GpuScene::Instances );
     auto const materials_info = scene.buffer_info( GpuScene::Materials );
+    auto const spectra_info   = scene.buffer_info( GpuScene::Spectra );
+    auto const lighting_info  = scene.buffer_info( GpuScene::LightingRange );
 
     auto const set = pipeline.descriptor_set( );
 
@@ -131,6 +137,8 @@ auto write_scene_descriptors(
         storage_buffer_write( set, IndicesBinding, indices_info ),
         storage_buffer_write( set, InstancesBinding, instances_info ),
         storage_buffer_write( set, MaterialsBinding, materials_info ),
+        storage_buffer_write( set, SpectraBinding, spectra_info ),
+        storage_buffer_write( set, LightingBinding, lighting_info ),
     };
     gpu.device( ).get( ).updateDescriptorSets( writes, { } );
 }
@@ -272,15 +280,16 @@ Renderer::Renderer( GpuScene scene, vlk::RayTracingPipeline pipeline, Targets ta
 }
 
 auto Renderer::create(
-    vlk::objs::VulkanGpu const& gpu,
-    vlk::CommandPool const&     command_pool,
-    vk::Queue const             queue,
-    Scene const&                scene,
-    glm::uvec2 const            size
+    vlk::objs::VulkanGpu const&   gpu,
+    vlk::CommandPool const&       command_pool,
+    vk::Queue const               queue,
+    Scene const&                  scene,
+    ColorMatchingFunctions const& cmfs,
+    glm::uvec2 const              size
 ) -> utils::Result< Renderer >
 {
     LTB_CHECK( auto const functions, vlk::RayTracingFunctions::create( gpu.device( ) ) );
-    LTB_CHECK( auto gpu_scene, GpuScene::create( gpu, command_pool, queue, scene ) );
+    LTB_CHECK( auto gpu_scene, GpuScene::create( gpu, command_pool, queue, scene, cmfs ) );
 
     LTB_CHECK( auto pipeline, create_pipeline( gpu, functions ) );
     write_scene_descriptors( gpu, pipeline, gpu_scene );

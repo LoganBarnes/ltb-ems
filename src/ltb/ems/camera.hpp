@@ -75,8 +75,9 @@ struct RenderSettings
     CameraView view = { };
     ViewMode   mode = ViewMode::Shaded;
 
-    /// \brief The direction towards the sun (doesn't have to be normalized).
-    glm::vec3 direction_to_light = { 0.5F, -0.3F, 1.0F };
+    /// \brief The camera's exposure value at ISO 100 (15 suits a sunny day). Luminance of
+    ///        1.2 * 2^EV100 cd m^-2 or more shows as white.
+    float32 exposure_ev100 = 15.0F;
 
     auto operator==( RenderSettings const& ) const -> bool = default;
 };
@@ -92,18 +93,23 @@ struct TraceConstants
     glm::vec4 right   = { };
     glm::vec4 up      = { };
 
-    glm::vec4 direction_to_light = { };
-
     uint32 view_mode = 0U;
 
     /// \brief How many samples are already accumulated (0 starts over).
     uint32 sample_index = 0U;
 
-    uint32 padding0 = 0U;
-    uint32 padding1 = 0U;
+    /// \brief Multiplies luminance (cd m^-2) to give display values (1 is white).
+    float32 exposure_scale = 1.0F;
+
+    uint32 padding = 0U;
 };
 
-static_assert( sizeof( TraceConstants ) == 96U, "Must match the push constants in scene.rgen" );
+static_assert( sizeof( TraceConstants ) == 80U, "Must match the push constants in scene.rgen" );
+
+/// \brief The display value of 1 cd m^-2 at `exposure_ev100` (the saturation-based exposure
+///        of ISO 12232: white is 1.2 * 2^EV100 cd m^-2).
+[[nodiscard( "Const computation" )]]
+auto exposure_scale( float32 exposure_ev100 ) -> float32;
 
 /// \brief The constants that trace `settings` into an image of `image_size` pixels, adding
 ///        the sample after the first `sample_index`.

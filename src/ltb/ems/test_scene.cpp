@@ -3,6 +3,9 @@
 // ///////////////////////////////////////////////////////////////////////////////////////
 #include "ltb/ems/test_scene.hpp"
 
+// project
+#include "ltb/ems/lighting.hpp"
+
 // external
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -44,8 +47,15 @@ auto box_on_floor( glm::vec2 const position, glm::vec3 const size, float32 const
     return glm::scale( transform, size );
 }
 
-auto test_scene( ) -> Scene
+auto test_scene( StandardSpectra const& spectra ) -> utils::Result< Scene >
 {
+    auto const& chart = spectra.colorchecker;
+    LTB_CHECK( auto const neutral, find_spectrum( chart, "neutral_6.5_(.44_d)" ) );
+    LTB_CHECK( auto const red, find_spectrum( chart, "red" ) );
+    LTB_CHECK( auto const green, find_spectrum( chart, "green" ) );
+    LTB_CHECK( auto const blue, find_spectrum( chart, "blue" ) );
+    LTB_CHECK( auto const white, find_spectrum( chart, "white_9.5_(.05_d)" ) );
+
     // Big enough that its edge is close to the horizon from anywhere near the boxes.
     constexpr auto floor_size = glm::vec3( 200.0F, 200.0F, 0.2F );
 
@@ -63,14 +73,14 @@ auto test_scene( ) -> Scene
         Mirror,
     };
 
-    return {
+    return Scene{
         .meshes    = { unit_box_mesh( ) },
         .materials = {
-            { .name = "floor", .albedo = { 0.6F, 0.6F, 0.6F } },
-            { .name = "red", .albedo = { 0.9F, 0.25F, 0.2F } },
-            { .name = "green", .albedo = { 0.2F, 0.65F, 0.3F } },
-            { .name = "blue", .albedo = { 0.2F, 0.4F, 0.9F } },
-            { .name = "mirror", .albedo = { 0.95F, 0.95F, 0.95F }, .reflectivity = 0.9F },
+            { .name = "floor", .albedo = neutral },
+            { .name = "red", .albedo = red },
+            { .name = "green", .albedo = green },
+            { .name = "blue", .albedo = blue },
+            { .name = "mirror", .albedo = white, .reflectivity = 0.9F },
         },
         .instances = {
             { .material = Floor, .world_from_object = floor },
@@ -80,6 +90,7 @@ auto test_scene( ) -> Scene
             { .material = Mirror, .world_from_object = box_on_floor( { +0.0F, +0.0F }, { 0.8F, 0.8F, 2.2F }, 35.0F ) },
             { .material = Red, .world_from_object = box_on_floor( { +0.6F, -1.8F }, { 0.5F, 0.5F, 0.5F }, 70.0F ) },
         },
+        .lighting = daylight( spectra, { 0.5F, -0.3F, 1.0F } ),
     };
 }
 

@@ -144,13 +144,16 @@ auto EmsApp::create( window::GlfwWindow const& window ) -> utils::Result< EmsApp
         )
     );
 
+    LTB_CHECK( auto const spectra, load_standard_spectra( ) );
+    LTB_CHECK( auto const scene, test_scene( spectra ) );
     LTB_CHECK(
         auto renderer,
         Renderer::create(
             gpu,
             cmd_and_sync.command_pool( ),
             graphics_queue,
-            test_scene( ),
+            scene,
+            spectra.cie_1931,
             to_size( presentation.swapchain( ).settings( ).extent )
         )
     );
@@ -260,6 +263,8 @@ auto EmsApp::configure_gui( ) -> void
         ImGui::RadioButton( "Depth", &mode, static_cast< int32 >( ViewMode::Depth ) );
         view_mode_ = static_cast< ViewMode >( mode );
 
+        ImGui::SliderFloat( "Exposure (EV100)", &exposure_ev100_, 0.0F, 20.0F, "%.1f" );
+
         ImGui::TextDisabled( "Drag to turn the camera, scroll to zoom" );
     }
     ImGui::End( );
@@ -317,7 +322,11 @@ auto EmsApp::record_render_commands( vlk::objs::FrameInfo const& frame ) -> util
 {
     auto const& commands = frame.command_buffer;
 
-    auto const settings = RenderSettings{ .view = to_view( camera_ ), .mode = view_mode_ };
+    auto const settings = RenderSettings{
+        .view           = to_view( camera_ ),
+        .mode           = view_mode_,
+        .exposure_ev100 = exposure_ev100_
+    };
 
     // Stops adding samples once the image has enough, unless something changed.
     auto const max_samples = static_cast< uint32 >( max_samples_ );

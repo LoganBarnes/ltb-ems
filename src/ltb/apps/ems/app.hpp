@@ -64,6 +64,9 @@ private:
     OrbitCamera camera_    = { };
     ViewMode    view_mode_ = ViewMode::Shaded;
 
+    /// \brief The camera's exposure value at ISO 100.
+    float32 exposure_ev100_ = RenderSettings{ }.exposure_ev100;
+
     /// \brief Tracing stops once this many samples per pixel are accumulated.
     int32 max_samples_ = 1024;
 };

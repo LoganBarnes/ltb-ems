@@ -17,9 +17,6 @@ layout(set = 0, binding = 4) readonly buffer Indices {
 layout(set = 0, binding = 5) readonly buffer Instances {
     InstanceRecord instances[]; // Indexed by the instance's custom index.
 };
-layout(set = 0, binding = 6) readonly buffer Materials {
-    MaterialRecord materials[];
-};
 
 layout(location = 0) rayPayloadInEXT RayPayload payload;
 
@@ -30,7 +27,6 @@ vec3 vertex_position(InstanceRecord instance, uint triangle_corner) {
 
 void main() {
     InstanceRecord instance = instances[gl_InstanceCustomIndexEXT];
-    MaterialRecord material = materials[instance.material];
 
     vec3 p0 = vertex_position(instance, 0);
     vec3 p1 = vertex_position(instance, 1);
@@ -47,6 +43,5 @@ void main() {
     payload.distance     = gl_HitTEXT;
     payload.position     = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
     payload.normal       = normal;
-    payload.albedo       = material.albedo_reflectivity.rgb;
-    payload.reflectivity = material.albedo_reflectivity.w;
+    payload.material     = instance.material;
 }

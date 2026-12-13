@@ -39,15 +39,24 @@ TEST( TestSceneTest, UnitBoxIsClosedAndFacesOutwards )
     }
 }
 
+auto load_test_scene( ) -> Scene
+{
+    auto const spectra = load_standard_spectra( );
+    EXPECT_TRUE( spectra.has_value( ) ) << spectra.error( ).error_message( );
+    auto scene = test_scene( spectra.value( ) );
+    EXPECT_TRUE( scene.has_value( ) ) << scene.error( ).error_message( );
+    return scene.value_or( Scene{ } );
+}
+
 TEST( TestSceneTest, IsValid )
 {
-    auto const valid = validate_scene( test_scene( ) );
+    auto const valid = validate_scene( load_test_scene( ) );
     EXPECT_TRUE( valid.has_value( ) ) << valid.error( ).error_message( );
 }
 
 TEST( TestSceneTest, BoxesStandOnTheFloor )
 {
-    auto const scene = test_scene( );
+    auto const scene = load_test_scene( );
     ASSERT_GT( scene.instances.size( ), 1U );
 
     // The unit box's top and bottom faces are at z = +-0.5.

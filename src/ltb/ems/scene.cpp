@@ -5,6 +5,7 @@
 
 // standard
 #include <algorithm>
+#include <format>
 #include <ranges>
 
 namespace ltb::ems
@@ -71,10 +72,41 @@ struct ToInstanceRecord
     }
 };
 
-auto to_material_record( Material const& material ) -> MaterialRecord
+auto append_spectrum( PackedScene& packed, Spectrum const& spectrum ) -> uint32
 {
-    return { .albedo_reflectivity = glm::vec4( material.albedo, material.reflectivity ) };
+    auto const index = static_cast< uint32 >( packed.spectra.size( ) / visible_grid.count );
+    packed.spectra.append_range( sample( spectrum, visible_grid ) );
+    return index;
 }
+
+auto pack_lighting( PackedScene& packed, Lighting const& lighting ) -> void
+{
+    packed.lighting.sky_spectrum = append_spectrum( packed, lighting.sky_radiance_w_m2_sr_nm );
+    packed.lighting.sun_spectrum = append_spectrum(
+        packed,
+        lighting.sun ? lighting.sun->irradiance_w_m2_nm : constant_spectrum( 0.0F )
+    );
+
+    if ( lighting.sun )
+    {
+        packed.lighting.direction_to_sun
+            = glm::vec4( glm::normalize( lighting.sun->direction_to_sun ), 1.0F );
+    }
+}
+
+/// \brief Appends a material's spectra and returns the record that points to them.
+struct PackMaterial
+{
+    PackedScene& packed;
+
+    auto operator( )( Material const& material ) const -> MaterialRecord
+    {
+        return {
+            .albedo_spectrum = append_spectrum( packed, material.albedo ),
+            .reflectivity    = material.reflectivity,
+        };
+    }
+};
 
 } // namespace
 
@@ -90,6 +122,23 @@ auto validate_scene( Scene const& scene ) -> utils::Result< void >
     for ( auto const [ mesh_index, mesh ] : std::views::enumerate( scene.meshes ) )
     {
         LTB_CHECK( validate_mesh( mesh, static_cast< size_t >( mesh_index ) ) );
+    }
+
+    for ( auto const& material : scene.materials )
+    {
+        LTB_CHECK( validate_spectrum(
+            material.albedo,
+            std::format( "albedo of material '{}'", material.name )
+        ) );
+    }
+    LTB_CHECK( validate_spectrum( scene.lighting.sky_radiance_w_m2_sr_nm, "sky radiance" ) );
+    if ( auto const& sun = scene.lighting.sun )
+    {
+        LTB_CHECK( validate_spectrum( sun->irradiance_w_m2_nm, "sun irradiance" ) );
+        if ( glm::length( sun->direction_to_sun ) <= 0.0F )
+        {
+            return LTB_MAKE_UNEXPECTED_ERROR( "The direction to the sun must not be zero" );
+        }
     }
 
     for ( auto const [ instance_index, instance ] : std::views::enumerate( scene.instances ) )
@@ -116,13 +165,24 @@ auto validate_scene( Scene const& scene ) -> utils::Result< void >
     return utils::success( );
 }
 
-auto pack_scene( Scene const& scene ) -> PackedScene
+auto pack_scene(
+    Scene const&    scene,
+    Spectrum const& x_bar,
+    Spectrum const& y_bar,
+    Spectrum const& z_bar
+) -> PackedScene
 {
     auto packed = PackedScene{ };
     std::ranges::for_each( scene.meshes, PackMesh{ packed } );
     packed.instances = scene.instances | std::views::transform( ToInstanceRecord{ packed.meshes } )
                      | std::ranges::to< std::vector >( );
-    packed.materials = scene.materials | std::views::transform( to_material_record )
+
+    // In `PackedSpectrum` order.
+    append_spectrum( packed, x_bar );
+    append_spectrum( packed, y_bar );
+    append_spectrum( packed, z_bar );
+    pack_lighting( packed, scene.lighting );
+    packed.materials = scene.materials | std::views::transform( PackMaterial{ packed } )
                      | std::ranges::to< std::vector >( );
     return packed;
 }

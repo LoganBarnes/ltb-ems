@@ -17,12 +17,9 @@ namespace
 
 constexpr auto tolerance = 1e-5F;
 
-auto settings_for(
-    CameraView const& view,
-    glm::vec3 const   direction_to_light = { 0.0F, 0.0F, 1.0F }
-) -> RenderSettings
+auto settings_for( CameraView const& view ) -> RenderSettings
 {
-    return { .view = view, .direction_to_light = direction_to_light };
+    return { .view = view };
 }
 
 TEST( CameraTest, ForwardPointsAtTheTarget )
@@ -59,18 +56,27 @@ TEST( CameraTest, ImagePlaneAxesArePerpendicularAndScaledByTheFieldOfView )
     EXPECT_GT( glm::dot( glm::cross( right, forward ), view.vertical ), 0.0F );
 }
 
-TEST( CameraTest, ConstantsCarryTheLightModeAndSample )
+TEST( CameraTest, ConstantsCarryTheModeSampleAndExposure )
 {
-    auto settings = settings_for( CameraView{ }, { 0.0F, 3.0F, 4.0F } );
-    settings.mode = ViewMode::Depth;
+    auto settings           = settings_for( CameraView{ } );
+    settings.mode           = ViewMode::Depth;
+    settings.exposure_ev100 = 3.0F;
 
     auto const constants = make_trace_constants( settings, { 8U, 8U }, 17U );
 
-    EXPECT_NEAR( glm::length( glm::vec3( constants.direction_to_light ) ), 1.0F, tolerance );
-    EXPECT_NEAR( constants.direction_to_light.y, 0.6F, tolerance );
-    EXPECT_EQ( constants.direction_to_light.w, 0.0F );
     EXPECT_EQ( constants.view_mode, static_cast< uint32 >( ViewMode::Depth ) );
     EXPECT_EQ( constants.sample_index, 17U );
+    EXPECT_FLOAT_EQ( constants.exposure_scale, exposure_scale( 3.0F ) );
+}
+
+TEST( CameraTest, ExposureMakesSaturationLuminanceWhite )
+{
+    // ISO 12232: at EV100, 1.2 * 2^EV100 cd m^-2 saturates.
+    EXPECT_FLOAT_EQ( exposure_scale( 0.0F ), 1.0F / 1.2F );
+    EXPECT_FLOAT_EQ( 1.2F * std::exp2( 15.0F ) * exposure_scale( 15.0F ), 1.0F );
+
+    // One stop more halves the display value.
+    EXPECT_FLOAT_EQ( exposure_scale( 11.0F ), exposure_scale( 10.0F ) * 0.5F );
 }
 
 TEST( OrbitCameraTest, EyeIsAtTheDistanceAndAnglesFromTheTarget )
@@ -136,9 +142,13 @@ TEST( RenderSettingsTest, AnyChangeMakesThemDifferent )
     auto other_mode = settings;
     other_mode.mode = ViewMode::Normals;
 
+    auto brighter = settings;
+    brighter.exposure_ev100 -= 1.0F;
+
     EXPECT_EQ( settings, RenderSettings{ } );
     EXPECT_NE( settings, moved );
     EXPECT_NE( settings, other_mode );
+    EXPECT_NE( settings, brighter );
 }
 
 } // namespace
