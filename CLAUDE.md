@@ -27,9 +27,8 @@ cmake --build cmake-build-default --config Debug --target ems ems-check ems-unit
 ```
 
 - Use `cmake-build-default/` (the CLion profile directory) instead of creating a second one.
-- Format with `/usr/bin/clang-format-21` (the `clang-format` on `PATH` is v14 and rejects `.clang-format`).
-- `cmake` and `ctest` are not on `PATH`. CLion's bundled ones work:
-  `~/.local/share/JetBrains/Toolbox/apps/clion/plugins/cmake/bin/cmake/linux/x64/bin/`.
+- Format with clang-format 21 (older versions may reject `.clang-format`).
+- Machine-specific tool locations, if any, are in `CLAUDE.local.md` (not committed).
 - `CPM_SOURCE_CACHE` must be an absolute path when set in an IDE (CLion doesn't expand `$HOME`).
 - ltb-vlk is built from the local `ltb-vlk/` submodule automatically, with
   `LTB_VLK_BUILD_RAY_TRACING=ON` (`cmake/ThirdParty.cmake`).
@@ -37,8 +36,8 @@ cmake --build cmake-build-default --config Debug --target ems ems-check ems-unit
 - Shaders (`res/shaders/*.{rgen,rmiss,rchit,vert,frag,comp}`) compile to
   `<build dir>/spirv/` as part of the build, all targeting Vulkan 1.2 (ray tracing needs
   SPIR-V 1.4). `*.glsl` files are includes.
-- Builds with Vulkan SDK 1.4.357, even though ltb-vlk's ray tracing header only specializes a
-  dispatch-loader trait for Vulkan-Hpp 1.4.335–1.4.337.
+- Builds with newer Vulkan SDKs too, even though ltb-vlk's ray tracing header only
+  specializes a dispatch-loader trait for Vulkan-Hpp 1.4.335–1.4.337.
 
 ## Verify changes
 
@@ -73,8 +72,8 @@ ctest --test-dir cmake-build-default -C Debug
 - Debug builds load the validation layer. `ValidationErrorSink` collects error-level
   `Validation Layer: ...` messages: `ems-check` fails on any, and the GPU tests fail the test
   that logged them. Debug-level validation messages are informational.
-- The device picked on this machine is the RTX 4050 (the Radeon 890M also supports ray
-  tracing; llvmpipe does not).
+- The renderer picks a device with ray tracing support; software rasterizers such as
+  llvmpipe don't have it.
 
 ## Layout
 
@@ -199,12 +198,12 @@ ctest --test-dir cmake-build-default -C Debug
 ## ltb-vlk
 
 `ltb-vlk` is the owner's own library and is meant to be edited here: fix bugs and improve it
-directly in the submodule. The most up-to-date checkout is `~/Documents/projects/cpp/ltb-vlk`.
+directly in the submodule.
 
 - Commit submodule changes on a branch (e.g. `ltb-ems`) and push that branch before pushing an
   ltb-ems commit that moves the submodule pointer.
-- Don't push to ltb-vlk `main` without being asked. Other projects (`flew-id`, `cfd`) use
-  ltb-vlk, so call out API-breaking changes.
+- Don't push to ltb-vlk `main` without being asked. Other projects use ltb-vlk, so call out
+  API-breaking changes.
 
 ## Conventions
 

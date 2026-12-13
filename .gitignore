@@ -21,3 +21,6 @@ __pycache__/
 
 # Blender backups
 *.blend1
+
+# Machine-specific Claude Code notes
+CLAUDE.local.md
