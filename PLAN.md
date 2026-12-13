@@ -283,15 +283,23 @@ Raw downloads are cached, not committed, unless the license allows it.
     wiring or a leaky microwave door seal,
   - active millimeter-wave mode (e.g. 94 GHz, λ = 3 mm, ~0.7° at 0.3 m) that sees only what
     it illuminates and passes through clothing and thin drywall.
+- Show radio sources behind the viewer in the image, not only in the readout: for
+  example a wrap-around or all-directions view, or a direction marker from the
+  all-directions estimate.
+- Sample mirror images of sources in smooth surfaces (walls and ground in radio), so the
+  readout and images converge without wandering by a few dB; more generally, caustics
+  (e.g. bidirectional path tracing or path guiding).
 - Gameplay prototype and the engine decision.
 
 ## Risks
 
 - **Material data gaps,** especially between ~15 µm and 1 GHz and for tissue at X-ray
   energies. Mitigation: documented models, and a visible "modeled" flag in a debug view.
-- **Noise.** Small bright sources (X-ray tube, magnetron) converge slowly. Mitigation: next
-  event estimation (direct light sampling): the sun has it since phase 2, emitters need it in
-  phase 4.
+- **Noise.** Small bright sources (X-ray tube, magnetron, FM antenna) converge slowly.
+  Mitigated by next event estimation (the sun since phase 2, emitters since phase 4) and, in
+  microwave and radio, by sampling emitters from the camera (phase 5). What remains: radio
+  images of sources behind the viewer, mirror images of sources in smooth surfaces, and
+  caustics (light focused through glass or off metal), all found only by chance.
 - **ltb-vlk's ray tracing library is new.** It only specializes a Vulkan-Hpp trait for
   headers 1.4.335–1.4.337, but builds and runs with SDK 1.4.357. Fixes go into the submodule
   on a branch.
