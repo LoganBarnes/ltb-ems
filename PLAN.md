@@ -108,7 +108,7 @@ Raw downloads are cached, not committed, unless the license allows it.
 - **Done when:** both apps build with strict flags and `ems-check` writes an image of
   ltb-vlk's box scene with no validation errors.
 
-### 1. Ray tracing foundation
+### 1. Ray tracing foundation (done)
 - Port the example's pipeline into an `ltb/ems` library: scene buffers with device addresses,
   one bottom-level structure per mesh, one top-level for the scene, per-instance material
   indices via `custom_index`.

@@ -21,6 +21,64 @@ struct CameraView
 
     /// \brief The vertical field of view, in radians.
     float32 fov_y = glm::radians( 45.0F );
+
+    auto operator==( CameraView const& ) const -> bool = default;
+};
+
+/// \brief A camera that circles a target point, for mouse controls.
+struct OrbitCamera
+{
+    glm::vec3 target = { 0.0F, 0.0F, 0.8F };
+
+    /// \brief The distance from the target to the eye, in meters.
+    float32 distance = 7.5F;
+
+    /// \brief The angle around the vertical axis, in radians (0 looks along -x).
+    float32 yaw = 0.0F;
+
+    /// \brief The angle above the horizon, in radians.
+    float32 pitch = 0.37F;
+
+    /// \brief The vertical field of view, in radians.
+    float32 fov_y = glm::radians( 45.0F );
+};
+
+/// \brief Where `camera` is and what it looks at.
+[[nodiscard( "Const computation" )]]
+auto to_view( OrbitCamera const& camera ) -> CameraView;
+
+/// \brief Turns `camera` by `delta_radians` (x around the vertical axis, y up and down).
+///        The pitch stays just short of straight up or down.
+[[nodiscard( "Const computation" )]]
+auto rotate( OrbitCamera camera, glm::vec2 delta_radians ) -> OrbitCamera;
+
+/// \brief Moves `camera` closer (positive `steps`) or further away, by 10% per step. The
+///        distance stays between 0.5 m and 100 m.
+[[nodiscard( "Const computation" )]]
+auto zoom( OrbitCamera camera, float32 steps ) -> OrbitCamera;
+
+/// \brief What each pixel shows.
+enum class ViewMode : uint32
+{
+    /// \brief Light reaching the camera (path traced).
+    Shaded,
+    /// \brief The world-space normal of the first surface hit, as `normal * 0.5 + 0.5`.
+    Normals,
+    /// \brief The distance to the first surface hit: white up close, darker further away.
+    Depth,
+};
+
+/// \brief Everything that determines the rendered image apart from the scene and its size.
+///        Accumulated samples are discarded when any of it changes.
+struct RenderSettings
+{
+    CameraView view = { };
+    ViewMode   mode = ViewMode::Shaded;
+
+    /// \brief The direction towards the sun (doesn't have to be normalized).
+    glm::vec3 direction_to_light = { 0.5F, -0.3F, 1.0F };
+
+    auto operator==( RenderSettings const& ) const -> bool = default;
 };
 
 /// \brief The push constants of `scene.rgen`, which must match it byte for byte.
@@ -35,21 +93,25 @@ struct TraceConstants
     glm::vec4 up      = { };
 
     glm::vec4 direction_to_light = { };
+
+    uint32 view_mode = 0U;
+
+    /// \brief How many samples are already accumulated (0 starts over).
+    uint32 sample_index = 0U;
+
+    uint32 padding0 = 0U;
+    uint32 padding1 = 0U;
 };
 
-static_assert( sizeof( TraceConstants ) == 80U, "Must match the push constants in scene.rgen" );
+static_assert( sizeof( TraceConstants ) == 96U, "Must match the push constants in scene.rgen" );
 
-/// \brief A view circling the test scene at `angle` radians around the vertical axis.
-[[nodiscard( "Const computation" )]]
-auto orbit_view( float32 angle ) -> CameraView;
-
-/// \brief The constants that trace `view` into an image of `image_size` pixels, lit from
-///        `direction_to_light` (which doesn't have to be normalized).
+/// \brief The constants that trace `settings` into an image of `image_size` pixels, adding
+///        the sample after the first `sample_index`.
 [[nodiscard( "Const computation" )]]
 auto make_trace_constants(
-    CameraView const& view,
-    glm::uvec2        image_size,
-    glm::vec3         direction_to_light
+    RenderSettings const& settings,
+    glm::uvec2            image_size,
+    uint32                sample_index
 ) -> TraceConstants;
 
 } // namespace ltb::ems

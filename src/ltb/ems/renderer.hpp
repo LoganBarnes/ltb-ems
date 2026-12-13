@@ -5,11 +5,10 @@
 
 // project
 #include "ltb/ems/camera.hpp"
-#include "ltb/rt/acceleration_structure.hpp"
+#include "ltb/ems/gpu_scene.hpp"
 #include "ltb/rt/ray_tracing_pipeline.hpp"
 #include "ltb/vlk/command_pool.hpp"
 #include "ltb/vlk/image_view.hpp"
-#include "ltb/vlk/objs/vulkan_buffer.hpp"
 #include "ltb/vlk/objs/vulkan_gpu.hpp"
 #include "ltb/vlk/objs/vulkan_image.hpp"
 
@@ -22,29 +21,33 @@
 namespace ltb::ems
 {
 
-/// \brief Traces rays into the scene and writes the result to an image (the target) that
-///        a window can draw or the host can read back. Used by both the windowed app and the
+/// \brief Path traces a scene progressively: each trace adds one sample per pixel to an
+///        accumulation image and writes the running average to a display image that a
+///        window can draw or the host can read back. Used by both the windowed app and the
 ///        headless check, so they always render the same thing.
 ///
-/// The target stays in `target_layout` for its whole life.
+/// Accumulated samples are discarded when the settings or the size change. Both images stay
+/// in `image_layout` for their whole life.
 class Renderer
 {
 public:
-    static constexpr auto target_format = vk::Format::eR8G8B8A8Unorm;
-    static constexpr auto target_layout = vk::ImageLayout::eGeneral;
+    static constexpr auto accumulation_format = vk::Format::eR32G32B32A32Sfloat;
+    static constexpr auto display_format      = vk::Format::eR8G8B8A8Unorm;
+    static constexpr auto image_layout        = vk::ImageLayout::eGeneral;
 
-    /// \brief Builds the scene's acceleration structures on `queue` (with command buffers
-    ///        from `command_pool`) and creates a target of `size` pixels. `gpu` must have
-    ///        been created with `vlk::enable_ray_tracing`.
+    /// \brief Uploads `scene`, builds its acceleration structures on `queue` (with command
+    ///        buffers from `command_pool`) and creates images of `size` pixels. `gpu` must
+    ///        have been created with `vlk::enable_ray_tracing`.
     static auto create(
         vlk::objs::VulkanGpu const& gpu,
         vlk::CommandPool const&     command_pool,
         vk::Queue                   queue,
+        Scene const&                scene,
         glm::uvec2                  size
     ) -> utils::Result< Renderer >;
 
-    /// \brief Replaces the target with one of `size` pixels (if it is a different size).
-    ///        The GPU must not be using the old target.
+    /// \brief Replaces the images with ones of `size` pixels (if it is a different size),
+    ///        which starts the accumulation over. The GPU must not be using the old images.
     auto resize(
         vlk::objs::VulkanGpu const& gpu,
         vlk::CommandPool const&     command_pool,
@@ -52,12 +55,11 @@ public:
         glm::uvec2                  size
     ) -> utils::Result< void >;
 
-    /// \brief Records tracing the scene into the target. Waits for any earlier shader or
-    ///        transfer reads of the target first.
-    auto record_trace( vk::CommandBuffer const& commands, TraceConstants const& constants ) const
-        -> void;
+    /// \brief Records adding one sample per pixel. Starts over if `settings` differ from the
+    ///        last trace's. Waits for earlier traces and reads of the display image first.
+    auto record_trace( vk::CommandBuffer const& commands, RenderSettings const& settings ) -> void;
 
-    /// \brief Records a barrier that makes the traced image visible to `dst_access` in
+    /// \brief Records a barrier that makes the display image visible to `dst_access` in
     ///        `dst_stage` (e.g. a fragment shader that samples it).
     auto record_trace_finished(
         vk::CommandBuffer const&     commands,
@@ -65,56 +67,73 @@ public:
         vk::AccessFlags const        dst_access
     ) const -> void;
 
-    /// \brief Traces the scene and copies the target back to the host as tightly packed
-    ///        8-bit RGBA pixels (sRGB encoded, top row first). Waits for the GPU to finish.
-    auto trace_and_read_pixels(
+    /// \brief Traces until `sample_count` samples per pixel are accumulated for `settings`
+    ///        (continuing from the samples already there if the settings are unchanged),
+    ///        then copies the display image back to the host as tightly packed 8-bit RGBA
+    ///        pixels (top row first). Waits for the GPU to finish.
+    auto render_and_read_pixels(
         vlk::objs::VulkanGpu const& gpu,
         vlk::CommandPool const&     command_pool,
         vk::Queue                   queue,
-        TraceConstants const&       constants
-    ) const -> utils::Result< std::vector< uint8 > >;
+        RenderSettings const&       settings,
+        uint32                      sample_count
+    ) -> utils::Result< std::vector< uint8 > >;
+
+    /// \brief The samples per pixel accumulated so far (counting traces that are recorded
+    ///        but may not have run yet).
+    [[nodiscard( "Const getter" )]]
+    auto sample_count( ) const -> uint32;
+
+    /// \brief The settings of the samples accumulated so far.
+    [[nodiscard( "Const getter" )]]
+    auto settings( ) const -> RenderSettings const&;
 
     [[nodiscard( "Const getter" )]]
     auto size( ) const -> glm::uvec2;
 
     [[nodiscard( "Const getter" )]]
-    auto target_view( ) const -> vk::ImageView;
+    auto display_view( ) const -> vk::ImageView;
 
 private:
-    /// \brief The image rays are traced into.
-    struct Target
+    struct Image
     {
-        glm::uvec2             size;
         vlk::objs::VulkanImage image;
         vlk::ImageView         view;
     };
 
-    Renderer(
-        vlk::objs::VulkanBuffer    mesh,
-        vlk::AccelerationStructure mesh_structure,
-        vlk::AccelerationStructure scene,
-        vlk::RayTracingPipeline    pipeline,
-        Target                     target
-    );
+    /// \brief The images rays are traced into.
+    struct Targets
+    {
+        glm::uvec2 size;
+        Image      accumulation;
+        Image      display;
+    };
 
-    static auto create_target(
+    Renderer( GpuScene scene, vlk::RayTracingPipeline pipeline, Targets targets );
+
+    static auto create_targets(
         vlk::objs::VulkanGpu const& gpu,
         vlk::CommandPool const&     command_pool,
         vk::Queue                   queue,
         glm::uvec2                  size
-    ) -> utils::Result< Target >;
+    ) -> utils::Result< Targets >;
 
-    static auto use_target(
+    /// \brief Starts the accumulation over if `settings` differ from the accumulated ones.
+    auto use_settings( RenderSettings const& settings ) -> void;
+
+    static auto use_targets(
         vlk::objs::VulkanGpu const&    gpu,
         vlk::RayTracingPipeline const& pipeline,
-        Target const&                  target
+        Targets const&                 targets
     ) -> void;
 
-    vlk::objs::VulkanBuffer    mesh_;
-    vlk::AccelerationStructure mesh_structure_;
-    vlk::AccelerationStructure scene_;
-    vlk::RayTracingPipeline    pipeline_;
-    Target                     target_;
+    GpuScene                scene_;
+    vlk::RayTracingPipeline pipeline_;
+    Targets                 targets_;
+
+    /// \brief The settings of the samples in the accumulation image.
+    RenderSettings settings_     = { };
+    uint32         sample_count_ = 0U;
 };
 
 } // namespace ltb::ems

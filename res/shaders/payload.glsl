@@ -1,8 +1,9 @@
 // What a ray reports back to the ray generation shader.
 struct RayPayload {
-    bool  hit;
     vec3  position;     // Where the ray hit (world space).
+    float distance;     // How far the ray went before it hit.
     vec3  normal;       // The surface normal there, facing the ray's origin.
-    vec3  color;        // The surface's color, or the sky's if nothing was hit.
-    float reflectivity; // 0 (matte) to 1 (mirror).
+    float reflectivity; // The fraction of reflections that are mirror-like.
+    vec3  albedo;       // The fraction of light the surface reflects, per RGB channel.
+    bool  hit;          // False if the ray left the scene.
 };

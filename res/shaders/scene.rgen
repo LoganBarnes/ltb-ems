@@ -4,20 +4,25 @@
 
 #include "color.glsl"
 #include "payload.glsl"
+#include "random.glsl"
+#include "sampling.glsl"
 
-// Traces one ray per pixel into the scene, then a ray towards the light to see if the
-// point it hit is in shadow, and repeats that along the reflection for shiny surfaces.
-// All rays are traced from here (not from the hit shader), so this works on devices
-// that only support a ray recursion depth of 1.
+// Adds one sample per pixel to the accumulation image and writes the running average to
+// the display image.
 //
-// This is the placeholder shading of the Phase 0 skeleton. The spectral path tracer
-// replaces it in Phase 2.
+// The shaded view is a placeholder RGB path tracer (diffuse and mirror surfaces, a sun and
+// a sky) until the spectral path tracer of Phase 2 replaces it. Its light values have no
+// physical units yet.
+//
+// All rays are traced from here (not from the hit shader), so this works on devices that
+// only support a ray recursion depth of 1.
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
-layout(set = 0, binding = 1, rgba8) uniform writeonly image2D image;
+layout(set = 0, binding = 1, rgba32f) uniform image2D accumulation;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D display;
 
-// Matches `ltb::ems::CameraRays`.
-layout(push_constant) uniform Camera {
+// Matches `ltb::ems::TraceConstants`.
+layout(push_constant) uniform Constants {
     vec4 eye;
     // Scaled so `forward + x * right + y * up` is the direction through the point (x, y)
     // of the image, with x and y from -1 to 1 (y up).
@@ -25,16 +30,38 @@ layout(push_constant) uniform Camera {
     vec4 right;
     vec4 up;
     vec4 direction_to_light;
-} camera;
+    uint view_mode;
+    uint sample_index; // How many samples are already accumulated (0 starts over).
+} constants;
 
 layout(location = 0) rayPayloadEXT RayPayload payload;
 layout(location = 1) rayPayloadEXT bool       in_shadow;
+
+// Matches `ltb::ems::ViewMode`.
+const uint shaded_view  = 0;
+const uint normals_view = 1;
+const uint depth_view   = 2;
 
 const uint  scene_miss_index  = 0;
 const uint  shadow_miss_index = 1;
 const float min_distance      = 0.001;
 const float max_distance      = 1000.0;
-const int   max_bounces       = 3;
+const int   max_bounces       = 6;
+
+// Placeholder light levels (no units yet).
+const float sun_irradiance = 3.0;
+const float sky_radiance   = 0.6;
+
+// The distance at which the depth view is half as bright as up close, in meters.
+const float depth_half_distance = 5.0;
+
+void trace(vec3 origin, vec3 direction) {
+    traceRayEXT(
+        scene, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, scene_miss_index,
+        origin, min_distance, direction, max_distance,
+        0 // The location of `payload`.
+    );
+}
 
 bool is_in_shadow(vec3 position, vec3 direction_to_light) {
     // The shadow miss shader clears this. Nothing else runs: the first hit ends the ray.
@@ -49,51 +76,91 @@ bool is_in_shadow(vec3 position, vec3 direction_to_light) {
     return in_shadow;
 }
 
-void main() {
-    vec2 pixel_center = vec2(gl_LaunchIDEXT.xy) + 0.5;
-    vec2 xy           = (pixel_center / vec2(gl_LaunchSizeEXT.xy)) * 2.0 - 1.0;
+vec3 sky(vec3 direction) {
+    const vec3 horizon = vec3(0.80, 0.86, 0.95);
+    const vec3 zenith  = vec3(0.25, 0.45, 0.85);
 
-    vec3 origin    = camera.eye.xyz;
-    // Image rows go down, so y is flipped.
-    vec3 direction = normalize(camera.forward.xyz + xy.x * camera.right.xyz - xy.y * camera.up.xyz);
+    // +z is up. Below the horizon (past the edge of the floor) looks like the horizon.
+    return sky_radiance * mix(horizon, zenith, clamp(direction.z, 0.0, 1.0));
+}
 
-    vec3 direction_to_light = normalize(camera.direction_to_light.xyz);
+// The light arriving along a ray from `origin` in `direction`.
+vec3 path_trace(vec3 origin, vec3 direction, inout uint random_state) {
+    vec3 direction_to_light = normalize(constants.direction_to_light.xyz);
 
-    vec3 color  = vec3(0.0);
-    vec3 weight = vec3(1.0); // How much the current ray contributes to the pixel.
+    vec3 radiance   = vec3(0.0);
+    vec3 throughput = vec3(1.0); // How much of the light found here reaches the camera.
 
     for (int bounce = 0; bounce <= max_bounces; ++bounce) {
-        traceRayEXT(
-            scene, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, scene_miss_index,
-            origin, min_distance, direction, max_distance,
-            0 // The location of `payload`.
-        );
+        trace(origin, direction);
 
         if (!payload.hit) {
-            color += weight * payload.color;
+            radiance += throughput * sky(direction);
             break;
         }
 
         // Copied, since tracing the shadow ray may not leave the payload untouched.
         vec3  position     = payload.position + payload.normal * min_distance;
         vec3  normal       = payload.normal;
-        vec3  surface      = payload.color;
+        vec3  albedo       = payload.albedo;
         float reflectivity = payload.reflectivity;
 
-        float diffuse = max(dot(normal, direction_to_light), 0.0);
-        if (diffuse > 0.0 && is_in_shadow(position, direction_to_light)) {
-            diffuse = 0.0;
-        }
-        const float ambient = 0.15;
-        color += weight * (1.0 - reflectivity) * surface * (ambient + (1.0 - ambient) * diffuse);
+        throughput *= albedo;
+        origin      = position;
 
-        if (reflectivity <= 0.0) {
-            break;
+        // Mirror reflections are chosen with a probability equal to their share, so only the
+        // albedo weights the path.
+        if (random_float(random_state) < reflectivity) {
+            direction = reflect(direction, normal);
+            continue;
         }
-        weight   *= reflectivity * surface;
-        origin    = position;
-        direction = reflect(direction, normal);
+
+        // Diffuse: light from the sun directly (it is too small to hit by chance), then a
+        // bounce in a random direction for everything else.
+        float cosine_to_light = dot(normal, direction_to_light);
+        if (cosine_to_light > 0.0 && !is_in_shadow(position, direction_to_light)) {
+            radiance += throughput * (sun_irradiance * cosine_to_light / pi);
+        }
+        direction = cosine_weighted_direction(normal, random_vec2(random_state));
+    }
+    return radiance;
+}
+
+void main() {
+    ivec2 pixel        = ivec2(gl_LaunchIDEXT.xy);
+    uint  random_state = random_seed(gl_LaunchIDEXT.xy, constants.sample_index);
+
+    // The first sample goes through the pixel's center, the rest anywhere in the pixel.
+    vec2 offset = constants.sample_index == 0 ? vec2(0.5) : random_vec2(random_state);
+    vec2 xy     = ((vec2(pixel) + offset) / vec2(gl_LaunchSizeEXT.xy)) * 2.0 - 1.0;
+
+    vec3 origin    = constants.eye.xyz;
+    // Image rows go down, so y is flipped.
+    vec3 direction = normalize(constants.forward.xyz + xy.x * constants.right.xyz - xy.y * constants.up.xyz);
+
+    vec3 value;
+    if (constants.view_mode == shaded_view) {
+        value = path_trace(origin, direction, random_state);
+    } else {
+        trace(origin, direction);
+        if (!payload.hit) {
+            value = vec3(0.0);
+        } else if (constants.view_mode == normals_view) {
+            value = payload.normal * 0.5 + 0.5;
+        } else {
+            value = vec3(depth_half_distance / (depth_half_distance + payload.distance));
+        }
     }
 
-    imageStore(image, ivec2(gl_LaunchIDEXT.xy), vec4(linear_to_srgb(color), 1.0));
+    vec4 sum = vec4(value, 1.0);
+    if (constants.sample_index > 0) {
+        sum += imageLoad(accumulation, pixel);
+    }
+    imageStore(accumulation, pixel, sum);
+
+    vec3 average = sum.rgb / sum.a;
+
+    // Light is encoded for display. The other views are data, shown as they are.
+    vec3 shown = constants.view_mode == shaded_view ? linear_to_srgb(average) : average;
+    imageStore(display, pixel, vec4(shown, 1.0));
 }

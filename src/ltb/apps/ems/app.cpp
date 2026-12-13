@@ -5,21 +5,41 @@
 
 // project
 #include "ltb/ems/ltb_ems_config.hpp"
+#include "ltb/ems/test_scene.hpp"
 #include "ltb/exec/app_defaults.hpp"
 #include "ltb/gui/imgui.hpp"
 #include "ltb/rt/ray_tracing_setup.hpp"
 #include "ltb/vlk/check.hpp"
 
 // external
-#include <glm/gtc/constants.hpp>
 #include <spdlog/spdlog.h>
+
+// standard
+#include <ranges>
+#include <vector>
 
 namespace ltb::ems
 {
 namespace
 {
 
-constexpr auto direction_to_light = glm::vec3( 0.5F, -0.3F, 1.0F );
+/// \brief How far the camera turns per pixel the mouse moves, in radians.
+constexpr auto radians_per_pixel = 0.005F;
+
+/// \brief Points a frame's display descriptor set at the rendered image.
+struct ToDisplayWrite
+{
+    vk::DescriptorImageInfo const& image_info;
+
+    auto operator( )( vk::DescriptorSet const set ) const -> vk::WriteDescriptorSet
+    {
+        return vk::WriteDescriptorSet{ }
+            .setDstSet( set )
+            .setDstBinding( 0U )
+            .setDescriptorType( vk::DescriptorType::eCombinedImageSampler )
+            .setImageInfo( image_info );
+    }
+};
 
 /// \brief Draws the rendered image over the whole window.
 auto create_display_pipeline(
@@ -130,6 +150,7 @@ auto EmsApp::create( window::GlfwWindow const& window ) -> utils::Result< EmsApp
             gpu,
             cmd_and_sync.command_pool( ),
             graphics_queue,
+            test_scene( ),
             to_size( presentation.swapchain( ).settings( ).extent )
         )
     );
@@ -166,34 +187,18 @@ auto EmsApp::use_rendered_image( ) -> void
 {
     auto const image_info = vk::DescriptorImageInfo{ }
                                 .setSampler( sampler_.get( ) )
-                                .setImageView( renderer_.target_view( ) )
-                                .setImageLayout( Renderer::target_layout );
+                                .setImageView( renderer_.display_view( ) )
+                                .setImageLayout( Renderer::image_layout );
 
-    auto writes = std::vector< vk::WriteDescriptorSet >{ };
-    for ( auto const& frame_set : display_.descriptor_sets( ).front( ).get( ) )
-    {
-        writes.push_back(
-            vk::WriteDescriptorSet{ }
-                .setDstSet( frame_set )
-                .setDstBinding( 0U )
-                .setDescriptorType( vk::DescriptorType::eCombinedImageSampler )
-                .setImageInfo( image_info )
-        );
-    }
+    // Every frame in flight shows the same image.
+    auto const writes = display_.descriptor_sets( ).front( ).get( )
+                      | std::views::transform( ToDisplayWrite{ image_info } )
+                      | std::ranges::to< std::vector >( );
     gpu_.device( ).get( ).updateDescriptorSets( writes, { } );
 }
 
 auto EmsApp::fixed_step_update( exec::UpdateLoopStatus const& status ) -> exec::UpdateRequests
 {
-    constexpr auto seconds_per_orbit = 24.0F;
-
-    if ( orbit_ )
-    {
-        auto const step_seconds = utils::to_seconds< float32 >( status.update_time_step );
-        camera_angle_ += glm::two_pi< float32 >( ) * ( step_seconds / seconds_per_orbit );
-        camera_angle_ = std::fmod( camera_angle_, glm::two_pi< float32 >( ) );
-    }
-
     return status.requests;
 }
 
@@ -215,14 +220,47 @@ auto EmsApp::frame_update( exec::UpdateLoopStatus const& status ) -> exec::Updat
     return status.requests;
 }
 
+auto EmsApp::handle_camera_input( ) -> void
+{
+    auto const& io = ImGui::GetIO( );
+    if ( io.WantCaptureMouse )
+    {
+        return;
+    }
+
+    if ( ImGui::IsMouseDragging( ImGuiMouseButton_Left ) )
+    {
+        // Dragging right turns the scene right, dragging up looks down on it.
+        auto const delta = glm::vec2( -io.MouseDelta.x, io.MouseDelta.y ) * radians_per_pixel;
+        camera_          = rotate( camera_, delta );
+    }
+    if ( io.MouseWheel != 0.0F )
+    {
+        camera_ = zoom( camera_, io.MouseWheel );
+    }
+}
+
 auto EmsApp::configure_gui( ) -> void
 {
+    this->handle_camera_input( );
+
     if ( ImGui::Begin( "View" ) )
     {
         ImGui::Text( "GPU: %s", gpu_.physical_device( ).properties( ).deviceName.data( ) );
         ImGui::Text( "FPS: %.1f", static_cast< double >( ImGui::GetIO( ).Framerate ) );
-        ImGui::Checkbox( "Orbit", &orbit_ );
-        ImGui::SliderAngle( "Camera angle", &camera_angle_, 0.0F, 360.0F );
+        ImGui::Text( "Samples: %u", renderer_.sample_count( ) );
+        ImGui::
+            SliderInt( "Max samples", &max_samples_, 1, 16384, "%d", ImGuiSliderFlags_Logarithmic );
+
+        auto mode = static_cast< int32 >( view_mode_ );
+        ImGui::RadioButton( "Shaded", &mode, static_cast< int32 >( ViewMode::Shaded ) );
+        ImGui::SameLine( );
+        ImGui::RadioButton( "Normals", &mode, static_cast< int32 >( ViewMode::Normals ) );
+        ImGui::SameLine( );
+        ImGui::RadioButton( "Depth", &mode, static_cast< int32 >( ViewMode::Depth ) );
+        view_mode_ = static_cast< ViewMode >( mode );
+
+        ImGui::TextDisabled( "Drag to turn the camera, scroll to zoom" );
     }
     ImGui::End( );
 }
@@ -279,10 +317,14 @@ auto EmsApp::record_render_commands( vlk::objs::FrameInfo const& frame ) -> util
 {
     auto const& commands = frame.command_buffer;
 
-    renderer_.record_trace(
-        commands,
-        make_trace_constants( orbit_view( camera_angle_ ), renderer_.size( ), direction_to_light )
-    );
+    auto const settings = RenderSettings{ .view = to_view( camera_ ), .mode = view_mode_ };
+
+    // Stops adding samples once the image has enough, unless something changed.
+    auto const max_samples = static_cast< uint32 >( max_samples_ );
+    if ( ( renderer_.sample_count( ) < max_samples ) || ( settings != renderer_.settings( ) ) )
+    {
+        renderer_.record_trace( commands, settings );
+    }
     renderer_.record_trace_finished(
         commands,
         vk::PipelineStageFlagBits::eFragmentShader,

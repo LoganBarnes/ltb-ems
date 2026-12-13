@@ -1,24 +1,46 @@
 # ##############################################################################
 # A Logan Thomas Barnes project
 # ##############################################################################
-file(
-  GLOB_RECURSE
-  LtbEms_TEST_SOURCE_FILES
-  LIST_DIRECTORIES
-  false
-  CONFIGURE_DEPENDS
-  ${CMAKE_CURRENT_LIST_DIR}/*.cpp
-)
 
-add_executable(
-  ems-tests
-  ${LtbEms_TEST_SOURCE_FILES}
-)
-target_link_libraries(
-  ems-tests
-  PRIVATE
-  LtbEms::LtbEms
-  GTest::gtest_main
-)
+# Creates one test executable from every `.cpp` file under `directory` and registers each
+# test case with CTest under `label`:
+#
+#   unit: CPU only, always runnable.                       `ctest -L unit`
+#   gpu:  needs a GPU that can trace rays (skips if none). `ctest -L gpu`
+function( ltb_ems_add_test_suite directory label )
+  file(
+    GLOB_RECURSE
+    ${directory}_TEST_SOURCES
+    LIST_DIRECTORIES
+    false
+    CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_LIST_DIR}/${directory}/*.cpp
+  )
 
-gtest_discover_tests( ems-tests )
+  set( target ems-${directory}-tests )
+
+  add_executable(
+    ${target}
+    ${${directory}_TEST_SOURCES}
+  )
+  target_link_libraries(
+    ${target}
+    PRIVATE
+    LtbEms::LtbEms
+    GTest::gtest_main
+  )
+  target_include_directories(
+    ${target}
+    PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/${directory}
+  )
+  gtest_discover_tests(
+    ${target}
+    PROPERTIES
+    LABELS
+    ${label}
+  )
+endfunction()
+
+ltb_ems_add_test_suite( unit unit )
+ltb_ems_add_test_suite( gpu gpu )

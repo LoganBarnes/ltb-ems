@@ -44,22 +44,42 @@ auto box_on_floor( glm::vec2 const position, glm::vec3 const size, float32 const
     return glm::scale( transform, size );
 }
 
-auto test_scene_transforms( ) -> std::vector< glm::mat4 >
+auto test_scene( ) -> Scene
 {
-    constexpr auto floor_size = glm::vec3( 16.0F, 16.0F, 0.2F );
+    // Big enough that its edge is close to the horizon from anywhere near the boxes.
+    constexpr auto floor_size = glm::vec3( 200.0F, 200.0F, 0.2F );
 
     // Lowered so its top is at height 0.
     auto const floor
         = glm::translate( glm::identity< glm::mat4 >( ), glm::vec3( 0.0F, 0.0F, -floor_size.z ) )
         * box_on_floor( { 0.0F, 0.0F }, floor_size, 0.0F );
 
+    enum MaterialIndex : uint32
+    {
+        Floor,
+        Red,
+        Green,
+        Blue,
+        Mirror,
+    };
+
     return {
-        floor,
-        box_on_floor( { +1.6F, +0.2F }, { 0.9F, 0.9F, 0.9F }, 20.0F ),
-        box_on_floor( { -0.4F, +1.7F }, { 0.7F, 0.7F, 1.6F }, 50.0F ),
-        box_on_floor( { -1.7F, -0.6F }, { 1.1F, 0.6F, 0.6F }, -15.0F ),
-        box_on_floor( { +0.0F, +0.0F }, { 0.8F, 0.8F, 2.2F }, 35.0F ), // The mirror.
-        box_on_floor( { +0.6F, -1.8F }, { 0.5F, 0.5F, 0.5F }, 70.0F ),
+        .meshes    = { unit_box_mesh( ) },
+        .materials = {
+            { .name = "floor", .albedo = { 0.6F, 0.6F, 0.6F } },
+            { .name = "red", .albedo = { 0.9F, 0.25F, 0.2F } },
+            { .name = "green", .albedo = { 0.2F, 0.65F, 0.3F } },
+            { .name = "blue", .albedo = { 0.2F, 0.4F, 0.9F } },
+            { .name = "mirror", .albedo = { 0.95F, 0.95F, 0.95F }, .reflectivity = 0.9F },
+        },
+        .instances = {
+            { .material = Floor, .world_from_object = floor },
+            { .material = Red, .world_from_object = box_on_floor( { +1.6F, +0.2F }, { 0.9F, 0.9F, 0.9F }, 20.0F ) },
+            { .material = Green, .world_from_object = box_on_floor( { -0.4F, +1.7F }, { 0.7F, 0.7F, 1.6F }, 50.0F ) },
+            { .material = Blue, .world_from_object = box_on_floor( { -1.7F, -0.6F }, { 1.1F, 0.6F, 0.6F }, -15.0F ) },
+            { .material = Mirror, .world_from_object = box_on_floor( { +0.0F, +0.0F }, { 0.8F, 0.8F, 2.2F }, 35.0F ) },
+            { .material = Red, .world_from_object = box_on_floor( { +0.6F, -1.8F }, { 0.5F, 0.5F, 0.5F }, 70.0F ) },
+        },
     };
 }
 

@@ -3,31 +3,67 @@
 // ///////////////////////////////////////////////////////////////////////////////////////
 #include "ltb/ems/camera.hpp"
 
+// external
+#include <glm/gtc/constants.hpp>
+
 // standard
+#include <algorithm>
 #include <cmath>
 
 namespace ltb::ems
 {
-
-auto orbit_view( float32 const angle ) -> CameraView
+namespace
 {
-    constexpr auto orbit_radius = 7.0F;
-    constexpr auto eye_height   = 3.5F;
 
-    auto view = CameraView{ };
-    view.eye  = { orbit_radius * std::cos( angle ), orbit_radius * std::sin( angle ), eye_height };
+constexpr auto min_distance_m = 0.5F;
+constexpr auto max_distance_m = 100.0F;
+constexpr auto zoom_per_step  = 0.9F;
+
+/// \brief Keeps the camera from looking straight up or down, where "right" is undefined.
+constexpr auto max_pitch = glm::half_pi< float32 >( ) - 0.01F;
+
+} // namespace
+
+auto to_view( OrbitCamera const& camera ) -> CameraView
+{
+    auto const horizontal = std::cos( camera.pitch );
+    auto const offset     = glm::vec3(
+        horizontal * std::cos( camera.yaw ),
+        horizontal * std::sin( camera.yaw ),
+        std::sin( camera.pitch )
+    );
+
+    auto view    = CameraView{ };
+    view.eye     = camera.target + ( offset * camera.distance );
+    view.look_at = camera.target;
+    view.fov_y   = camera.fov_y;
     return view;
 }
 
+auto rotate( OrbitCamera camera, glm::vec2 const delta_radians ) -> OrbitCamera
+{
+    camera.yaw   = std::fmod( camera.yaw + delta_radians.x, glm::two_pi< float32 >( ) );
+    camera.pitch = std::clamp( camera.pitch + delta_radians.y, -max_pitch, max_pitch );
+    return camera;
+}
+
+auto zoom( OrbitCamera camera, float32 const steps ) -> OrbitCamera
+{
+    camera.distance = std::
+        clamp( camera.distance * std::pow( zoom_per_step, steps ), min_distance_m, max_distance_m );
+    return camera;
+}
+
 auto make_trace_constants(
-    CameraView const& view,
-    glm::uvec2 const  image_size,
-    glm::vec3 const   direction_to_light
+    RenderSettings const& settings,
+    glm::uvec2 const      image_size,
+    uint32 const          sample_index
 ) -> TraceConstants
 {
-    auto const forward = glm::normalize( view.look_at - view.eye );
-    auto const right   = glm::normalize( glm::cross( forward, view.vertical ) );
-    auto const up      = glm::cross( right, forward );
+    auto const& view    = settings.view;
+    auto const  forward = glm::normalize( view.look_at - view.eye );
+    auto const  right   = glm::normalize( glm::cross( forward, view.vertical ) );
+    auto const  up      = glm::cross( right, forward );
 
     auto const half_height = std::tan( view.fov_y * 0.5F );
     auto const half_width  = half_height * static_cast< float32 >( image_size.x )
@@ -38,7 +74,9 @@ auto make_trace_constants(
         .forward            = glm::vec4( forward, 0.0F ),
         .right              = glm::vec4( right * half_width, 0.0F ),
         .up                 = glm::vec4( up * half_height, 0.0F ),
-        .direction_to_light = glm::vec4( glm::normalize( direction_to_light ), 0.0F ),
+        .direction_to_light = glm::vec4( glm::normalize( settings.direction_to_light ), 0.0F ),
+        .view_mode          = static_cast< uint32 >( settings.mode ),
+        .sample_index       = sample_index,
     };
 }
 

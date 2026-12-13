@@ -39,10 +39,16 @@ TEST( TestSceneTest, UnitBoxIsClosedAndFacesOutwards )
     }
 }
 
+TEST( TestSceneTest, IsValid )
+{
+    auto const valid = validate_scene( test_scene( ) );
+    EXPECT_TRUE( valid.has_value( ) ) << valid.error( ).error_message( );
+}
+
 TEST( TestSceneTest, BoxesStandOnTheFloor )
 {
-    auto const transforms = test_scene_transforms( );
-    ASSERT_GT( transforms.size( ), 1U );
+    auto const scene = test_scene( );
+    ASSERT_GT( scene.instances.size( ), 1U );
 
     // The unit box's top and bottom faces are at z = +-0.5.
     auto const top
@@ -50,10 +56,11 @@ TEST( TestSceneTest, BoxesStandOnTheFloor )
     auto const bottom
         = []( glm::mat4 const& m ) { return ( m * glm::vec4( 0.0F, 0.0F, -0.5F, 1.0F ) ).z; };
 
-    EXPECT_NEAR( top( transforms.front( ) ), 0.0F, tolerance ) << "floor";
-    for ( auto index = 1UZ; index < transforms.size( ); ++index )
+    EXPECT_NEAR( top( scene.instances.front( ).world_from_object ), 0.0F, tolerance ) << "floor";
+    for ( auto index = 1UZ; index < scene.instances.size( ); ++index )
     {
-        EXPECT_NEAR( bottom( transforms[ index ] ), 0.0F, tolerance ) << "box " << index;
+        EXPECT_NEAR( bottom( scene.instances[ index ].world_from_object ), 0.0F, tolerance )
+            << "box " << index;
     }
 }
 

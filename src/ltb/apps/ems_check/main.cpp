@@ -8,19 +8,20 @@
 // project
 #include "ltb/ems/image_io.hpp"
 #include "ltb/ems/renderer.hpp"
+#include "ltb/ems/test_scene.hpp"
+#include "ltb/ems/validation_errors.hpp"
 #include "ltb/rt/ray_tracing_setup.hpp"
 #include "ltb/vlk/check.hpp"
 
 // external
 #include <cxxopts.hpp>
-#include <spdlog/sinks/base_sink.h>
+#include <magic_enum.hpp>
 #include <spdlog/spdlog.h>
 
 // standard
-#include <atomic>
-#include <memory>
-#include <mutex>
+#include <cctype>
 #include <optional>
+#include <ranges>
 #include <unordered_set>
 
 namespace ltb::ems
@@ -30,64 +31,34 @@ namespace
 
 struct CheckOptions
 {
-    glm::uvec2 size = { 640U, 480U };
+    glm::uvec2 size         = { 640U, 480U };
+    uint32     sample_count = 64U;
+    ViewMode   view_mode    = ViewMode::Shaded;
 
-    /// \brief Where the camera is on its circle around the scene, in degrees.
-    float32 camera_angle = 30.0F;
+    /// \brief The camera's angle around the scene, in degrees.
+    float32 yaw_degrees = 30.0F;
 
     std::optional< std::filesystem::path > screenshot = std::nullopt;
 };
-
-constexpr auto direction_to_light = glm::vec3( 0.5F, -0.3F, 1.0F );
 
 /// \brief A traced image of the test scene has hundreds of colors. Fewer than this means
 ///        nothing (or only the sky) was drawn.
 constexpr auto min_distinct_colors = 64UZ;
 
-/// \brief Counts the validation layer's error messages (debug builds only: release builds
-///        don't load the layer).
-class ValidationErrorCounter : public spdlog::sinks::base_sink< std::mutex >
+auto to_rgb( auto const& pixel ) -> uint32
 {
-public:
-    [[nodiscard( "Const getter" )]]
-    auto count( ) const -> uint64
-    {
-        return count_.load( );
-    }
-
-protected:
-    auto sink_it_( spdlog::details::log_msg const& message ) -> void override
-    {
-        auto const text = std::string_view{ message.payload.data( ), message.payload.size( ) };
-        if ( ( message.level >= spdlog::level::err ) && text.contains( "Validation" ) )
-        {
-            ++count_;
-        }
-    }
-
-    auto flush_( ) -> void override
-    {
-    }
-
-private:
-    std::atomic< uint64 > count_ = 0U;
-};
+    return ( uint32{ pixel[ 0 ] } << 16U ) | ( uint32{ pixel[ 1 ] } << 8U ) | uint32{ pixel[ 2 ] };
+}
 
 auto count_distinct_colors( std::vector< uint8 > const& rgba ) -> size_t
 {
-    auto colors = std::unordered_set< uint32 >{ };
-    for ( auto index = 0UZ; ( index + 3UZ ) < rgba.size( ); index += 4UZ )
-    {
-        colors.insert(
-            ( uint32{ rgba[ index ] } << 16U ) | ( uint32{ rgba[ index + 1UZ ] } << 8U )
-            | uint32{ rgba[ index + 2UZ ] }
-        );
-    }
-    return colors.size( );
+    return ( rgba | std::views::chunk( 4 )
+             | std::views::transform( []( auto const& pixel ) { return to_rgb( pixel ); } )
+             | std::ranges::to< std::unordered_set >( ) )
+        .size( );
 }
 
-auto run_check( CheckOptions const& options, ValidationErrorCounter const& validation_errors )
-    -> utils::Result< void >
+auto run_check( CheckOptions const& options ) -> utils::Result< void >
 {
     auto gpu_settings = vlk::objs::VulkanGpuSettings{ };
     vlk::enable_ray_tracing( gpu_settings );
@@ -95,27 +66,34 @@ auto run_check( CheckOptions const& options, ValidationErrorCounter const& valid
     spdlog::info( "GPU: {}", gpu.physical_device( ).properties( ).deviceName.data( ) );
 
     auto const& queues = gpu.device( ).queues( );
-    LTB_CHECK_VALID( queues.contains( vlk::QueueType::Graphics ) );
+    LTB_CHECK_VALID(
+        queues.contains( vlk::QueueType::Graphics ),
+        "The GPU needs a graphics queue"
+    );
     auto const queue = queues.at( vlk::QueueType::Graphics );
 
     LTB_CHECK( auto const command_pool, vlk::CommandPool::create( gpu.device( ) ) );
-    LTB_CHECK( auto const renderer, Renderer::create( gpu, command_pool, queue, options.size ) );
-
-    auto const constants = make_trace_constants(
-        orbit_view( glm::radians( options.camera_angle ) ),
-        options.size,
-        direction_to_light
+    LTB_CHECK(
+        auto renderer,
+        Renderer::create( gpu, command_pool, queue, test_scene( ), options.size )
     );
+
+    auto camera = OrbitCamera{ };
+    camera.yaw  = glm::radians( options.yaw_degrees );
+
+    auto const settings = RenderSettings{ .view = to_view( camera ), .mode = options.view_mode };
     LTB_CHECK(
         auto const pixels,
-        renderer.trace_and_read_pixels( gpu, command_pool, queue, constants )
+        renderer.render_and_read_pixels( gpu, command_pool, queue, settings, options.sample_count )
     );
 
     auto const distinct_colors = count_distinct_colors( pixels );
     spdlog::info(
-        "Rendered {}x{} ({} distinct colors)",
+        "Rendered {}x{}, {} view, {} samples per pixel ({} distinct colors)",
         options.size.x,
         options.size.y,
+        magic_enum::enum_name( options.view_mode ),
+        renderer.sample_count( ),
         distinct_colors
     );
 
@@ -125,44 +103,104 @@ auto run_check( CheckOptions const& options, ValidationErrorCounter const& valid
         spdlog::info( "Wrote {}", options.screenshot->string( ) );
     }
 
-    LTB_CHECK_VALID( distinct_colors >= min_distinct_colors );
-    LTB_CHECK_VALID( 0U == validation_errors.count( ) );
-
+    if ( distinct_colors < min_distinct_colors )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "The image has only {} distinct colors (at least {} expected), so the scene "
+            "probably wasn't drawn",
+            distinct_colors,
+            min_distinct_colors
+        );
+    }
     return utils::success( );
 }
 
+auto equal_ignoring_case( char const a, char const b ) -> bool
+{
+    return std::tolower( static_cast< unsigned char >( a ) )
+        == std::tolower( static_cast< unsigned char >( b ) );
+}
+
+auto parse_view_mode( std::string const& name ) -> utils::Result< ViewMode >
+{
+    if ( auto const mode = magic_enum::enum_cast< ViewMode >( name, equal_ignoring_case ) )
+    {
+        return *mode;
+    }
+    return LTB_MAKE_UNEXPECTED_ERROR( "Unknown view '{}' (use shaded, normals or depth)", name );
+}
+
+/// \brief The options, or nothing if only the usage was asked for.
 auto parse_options( int32 const argc, char const* const* const argv )
-    -> std::optional< CheckOptions >
+    -> utils::Result< std::optional< CheckOptions > >
 {
     auto parser
         = cxxopts::Options( "ems-check", "Renders the scene without a window and checks it" );
 
-    auto defaults = CheckOptions{ };
+    auto const defaults = CheckOptions{ };
 
     // clang-format off
     parser.add_options( )
         ( "width", "Image width in pixels", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.size.x ) ) )
         ( "height", "Image height in pixels", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.size.y ) ) )
-        ( "angle", "Camera angle around the scene in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.camera_angle ) ) )
+        ( "samples", "Samples per pixel", cxxopts::value< uint32 >( )->default_value( std::to_string( defaults.sample_count ) ) )
+        ( "view", "What to show: shaded, normals or depth", cxxopts::value< std::string >( )->default_value( "shaded" ) )
+        ( "yaw", "Camera angle around the scene in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.yaw_degrees ) ) )
         ( "screenshot", "Write the image to this PNG file", cxxopts::value< std::string >( ) )
         ( "h,help", "Print usage" );
     // clang-format on
 
-    auto const result = parser.parse( argc, argv );
-    if ( result.count( "help" ) > 0U )
+    // cxxopts reports bad arguments with exceptions, which stop here.
+    try
     {
-        spdlog::info( "\n{}", parser.help( ) );
-        return std::nullopt;
+        auto const result = parser.parse( argc, argv );
+        if ( result.count( "help" ) > 0U )
+        {
+            spdlog::info( "\n{}", parser.help( ) );
+            return std::nullopt;
+        }
+
+        auto options = defaults;
+        options.size = { result[ "width" ].as< uint32 >( ), result[ "height" ].as< uint32 >( ) };
+        options.sample_count = result[ "samples" ].as< uint32 >( );
+        options.yaw_degrees  = result[ "yaw" ].as< float32 >( );
+        LTB_CHECK( options.view_mode, parse_view_mode( result[ "view" ].as< std::string >( ) ) );
+        if ( result.count( "screenshot" ) > 0U )
+        {
+            options.screenshot = result[ "screenshot" ].as< std::string >( );
+        }
+        return options;
+    }
+    catch ( cxxopts::OptionException const& error )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR( "Bad arguments: {}", error.what( ) );
+    }
+}
+
+auto ltb_main( int32 const argc, char const* const* const argv ) -> utils::Result< void >
+{
+    LTB_CHECK( auto const options, parse_options( argc, argv ) );
+    if ( !options )
+    {
+        return utils::success( );
     }
 
-    auto options = defaults;
-    options.size = { result[ "width" ].as< uint32 >( ), result[ "height" ].as< uint32 >( ) };
-    options.camera_angle = result[ "angle" ].as< float32 >( );
-    if ( result.count( "screenshot" ) > 0U )
+    auto const validation_errors = install_validation_error_sink( );
+
+    LTB_CHECK( run_check( *options ) );
+
+    // Checked after everything `run_check` made is destroyed, which can report errors too.
+    if ( auto const errors = validation_errors->take_errors( ); !errors.empty( ) )
     {
-        options.screenshot = result[ "screenshot" ].as< std::string >( );
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "Vulkan reported {} validation error(s), the first: {}",
+            errors.size( ),
+            errors.front( )
+        );
     }
-    return options;
+
+    spdlog::info( "Check passed" );
+    return utils::success( );
 }
 
 } // namespace
@@ -170,37 +208,10 @@ auto parse_options( int32 const argc, char const* const* const argv )
 
 auto main( ltb::int32 const argc, char const* argv[] ) -> int
 {
-    auto options = std::optional< ltb::ems::CheckOptions >{ };
-    try
+    if ( auto result = ltb::ems::ltb_main( argc, argv ); !result )
     {
-        options = ltb::ems::parse_options( argc, argv );
-    }
-    catch ( std::exception const& error )
-    {
-        spdlog::error( "{}", error.what( ) );
+        spdlog::error( result.error( ).error_message( ) );
         return EXIT_FAILURE;
     }
-    if ( !options )
-    {
-        return EXIT_SUCCESS;
-    }
-
-    auto const validation_errors = std::make_shared< ltb::ems::ValidationErrorCounter >( );
-    spdlog::default_logger( )->sinks( ).push_back( validation_errors );
-
-    if ( auto result = ltb::ems::run_check( *options, *validation_errors ); !result )
-    {
-        spdlog::error( result.error( ).debug_error_message( ) );
-        return EXIT_FAILURE;
-    }
-
-    // Objects destroyed at the end of `run_check` can also report errors.
-    if ( validation_errors->count( ) > 0U )
-    {
-        spdlog::error( "{} validation error(s)", validation_errors->count( ) );
-        return EXIT_FAILURE;
-    }
-
-    spdlog::info( "Check passed" );
     return EXIT_SUCCESS;
 }

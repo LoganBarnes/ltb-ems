@@ -6,12 +6,10 @@
 // project
 #include "ltb/ems/gpu_commands.hpp"
 #include "ltb/ems/ltb_ems_config.hpp"
-#include "ltb/ems/test_scene.hpp"
 #include "ltb/rt/ray_tracing_functions.hpp"
-#include "ltb/vlk/buffer_utils.hpp"
-#include "ltb/vlk/device_memory_utils.hpp"
 
 // standard
+#include <algorithm>
 #include <array>
 #include <cstring>
 
@@ -23,77 +21,23 @@ namespace
 /// \brief The bindings of `scene.rgen` and `scene.rchit`.
 enum Binding : uint32
 {
-    SceneBinding     = 0U,
-    TargetBinding    = 1U,
-    PositionsBinding = 2U,
-    IndicesBinding   = 3U,
+    SceneBinding        = 0U,
+    AccumulationBinding = 1U,
+    DisplayBinding      = 2U,
+    PositionsBinding    = 3U,
+    IndicesBinding      = 4U,
+    InstancesBinding    = 5U,
+    MaterialsBinding    = 6U,
 };
 
-constexpr auto bytes_per_pixel = vk::DeviceSize{ 4U };
+constexpr auto display_bytes_per_pixel = vk::DeviceSize{ 4U };
 
-/// \brief The mesh's positions followed by its indices, where the hit shader and the
-///        acceleration structure build can read them.
-auto create_mesh_buffer( vlk::objs::VulkanGpu const& gpu, TriangleMesh const& mesh )
-    -> utils::Result< vlk::objs::VulkanBuffer >
-{
-    // Each range is bound to the hit shader with its own descriptor offset, which must
-    // be aligned.
-    auto const alignment
-        = gpu.physical_device( ).properties( ).limits.minStorageBufferOffsetAlignment;
+/// \brief Traces are split over several submissions so a large image with many samples
+///        doesn't keep the GPU busy long enough for the driver to reset it.
+constexpr auto max_traces_per_submit = 32U;
 
-    auto const positions_size = mesh.positions.size( ) * sizeof( glm::vec3 );
-    auto const indices_size   = mesh.indices.size( ) * sizeof( uint32 );
-
-    auto layout = vlk::MemoryLayout{ };
-    vlk::append_memory_size( layout, { positions_size, alignment } );
-    vlk::append_memory_size( layout, { indices_size, alignment } );
-
-    LTB_CHECK(
-        auto buffer,
-        vlk::objs::VulkanBuffer::create(
-            gpu,
-            {
-                .layout = std::move( layout ),
-                .buffer_usage
-                = vk::BufferUsageFlagBits::eStorageBuffer
-                | vk::BufferUsageFlagBits::eShaderDeviceAddress
-                | vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR,
-                .memory_properties = vk::MemoryPropertyFlagBits::eHostVisible
-                                   | vk::MemoryPropertyFlagBits::eHostCoherent,
-                .store_mapped_value = true,
-            }
-        )
-    );
-
-    auto const& ranges = buffer.layout( ).ranges;
-    std::memcpy(
-        buffer.mapped_data( ) + ranges[ 0 ].offset,
-        mesh.positions.data( ),
-        positions_size
-    );
-    std::memcpy( buffer.mapped_data( ) + ranges[ 1 ].offset, mesh.indices.data( ), indices_size );
-
-    return buffer;
-}
-
-/// \brief Describes the mesh `create_mesh_buffer` made to the acceleration structure build.
-auto mesh_geometry(
-    vlk::objs::VulkanGpu const&    gpu,
-    vlk::objs::VulkanBuffer const& buffer,
-    TriangleMesh const&            mesh
-) -> vlk::TriangleGeometry
-{
-    auto const  address = vlk::buffer_device_address( gpu.device( ), buffer.buffer( ) );
-    auto const& ranges  = buffer.layout( ).ranges;
-
-    return {
-        .vertices       = address + ranges[ 0 ].offset,
-        .vertex_stride  = sizeof( glm::vec3 ),
-        .vertex_count   = static_cast< uint32 >( mesh.positions.size( ) ),
-        .indices        = address + ranges[ 1 ].offset,
-        .triangle_count = static_cast< uint32 >( mesh.indices.size( ) / 3U ),
-    };
-}
+constexpr auto whole_color_image
+    = vk::ImageSubresourceRange{ vk::ImageAspectFlagBits::eColor, 0U, 1U, 0U, 1U };
 
 auto create_pipeline( vlk::objs::VulkanGpu const& gpu, vlk::RayTracingFunctions const& functions )
     -> utils::Result< vlk::RayTracingPipeline >
@@ -125,9 +69,12 @@ auto create_pipeline( vlk::objs::VulkanGpu const& gpu, vlk::RayTracingFunctions 
             .closest_hit = { { .spirv_file = spirv_dir / "scene.rchit.spv" } },
             .uniform_bindings = {
                 binding( SceneBinding, eAccelerationStructureKHR, eRaygenKHR ),
-                binding( TargetBinding, eStorageImage, eRaygenKHR ),
+                binding( AccumulationBinding, eStorageImage, eRaygenKHR ),
+                binding( DisplayBinding, eStorageImage, eRaygenKHR ),
                 binding( PositionsBinding, eStorageBuffer, eClosestHitKHR ),
                 binding( IndicesBinding, eStorageBuffer, eClosestHitKHR ),
+                binding( InstancesBinding, eStorageBuffer, eClosestHitKHR ),
+                binding( MaterialsBinding, eStorageBuffer, eClosestHitKHR ),
             },
             .uniform_push_constants = {
                 vk::PushConstantRange{ }
@@ -138,31 +85,39 @@ auto create_pipeline( vlk::objs::VulkanGpu const& gpu, vlk::RayTracingFunctions 
     );
 }
 
-/// \brief Points the pipeline at the scene and at the mesh every instance in it uses.
-///        These never change, unlike the target (see `Renderer::use_target`).
+auto storage_buffer_write(
+    vk::DescriptorSet const         set,
+    uint32 const                    binding,
+    vk::DescriptorBufferInfo const& info
+) -> vk::WriteDescriptorSet
+{
+    return vk::WriteDescriptorSet{ }
+        .setDstSet( set )
+        .setDstBinding( binding )
+        .setDescriptorType( vk::DescriptorType::eStorageBuffer )
+        .setBufferInfo( info );
+}
+
+/// \brief Points the pipeline at the scene. This never changes, unlike the images (see
+///        `Renderer::use_targets`).
 auto write_scene_descriptors(
-    vlk::objs::VulkanGpu const&       gpu,
-    vlk::RayTracingPipeline const&    pipeline,
-    vlk::AccelerationStructure const& scene,
-    vlk::objs::VulkanBuffer const&    mesh
+    vlk::objs::VulkanGpu const&    gpu,
+    vlk::RayTracingPipeline const& pipeline,
+    GpuScene const&                scene
 ) -> void
 {
     auto const scene_info
         = vk::WriteDescriptorSetAccelerationStructureKHR{ }.setAccelerationStructures(
-            scene.get( )
+            scene.top_level( ).get( )
         );
 
-    auto const& ranges         = mesh.layout( ).ranges;
-    auto const  positions_info = vk::DescriptorBufferInfo{ }
-                                    .setBuffer( mesh.buffer( ).get( ) )
-                                    .setOffset( ranges[ 0 ].offset )
-                                    .setRange( ranges[ 0 ].size );
-    auto const indices_info = vk::DescriptorBufferInfo{ }
-                                  .setBuffer( mesh.buffer( ).get( ) )
-                                  .setOffset( ranges[ 1 ].offset )
-                                  .setRange( ranges[ 1 ].size );
+    auto const positions_info = scene.buffer_info( GpuScene::Positions );
+    auto const indices_info   = scene.buffer_info( GpuScene::Indices );
+    auto const instances_info = scene.buffer_info( GpuScene::Instances );
+    auto const materials_info = scene.buffer_info( GpuScene::Materials );
 
-    auto const set    = pipeline.descriptor_set( );
+    auto const set = pipeline.descriptor_set( );
+
     auto const writes = std::array{
         // The acceleration structure is passed in an extension struct, so its count is
         // set by hand.
@@ -172,22 +127,16 @@ auto write_scene_descriptors(
             .setDescriptorType( vk::DescriptorType::eAccelerationStructureKHR )
             .setDescriptorCount( 1U )
             .setPNext( &scene_info ),
-        vk::WriteDescriptorSet{ }
-            .setDstSet( set )
-            .setDstBinding( PositionsBinding )
-            .setDescriptorType( vk::DescriptorType::eStorageBuffer )
-            .setBufferInfo( positions_info ),
-        vk::WriteDescriptorSet{ }
-            .setDstSet( set )
-            .setDstBinding( IndicesBinding )
-            .setDescriptorType( vk::DescriptorType::eStorageBuffer )
-            .setBufferInfo( indices_info ),
+        storage_buffer_write( set, PositionsBinding, positions_info ),
+        storage_buffer_write( set, IndicesBinding, indices_info ),
+        storage_buffer_write( set, InstancesBinding, instances_info ),
+        storage_buffer_write( set, MaterialsBinding, materials_info ),
     };
     gpu.device( ).get( ).updateDescriptorSets( writes, { } );
 }
 
-/// \brief A barrier for the whole of `image`.
-auto target_barrier(
+/// \brief A barrier for the whole of `image`, which ends up in `Renderer::image_layout`.
+auto image_barrier(
     vk::Image const       image,
     vk::ImageLayout const old_layout,
     vk::AccessFlags const src_access,
@@ -198,183 +147,104 @@ auto target_barrier(
         .setSrcAccessMask( src_access )
         .setDstAccessMask( dst_access )
         .setOldLayout( old_layout )
-        .setNewLayout( Renderer::target_layout )
+        .setNewLayout( Renderer::image_layout )
         .setSrcQueueFamilyIndex( vk::QueueFamilyIgnored )
         .setDstQueueFamilyIndex( vk::QueueFamilyIgnored )
         .setImage( image )
-        .setSubresourceRange( { vk::ImageAspectFlagBits::eColor, 0U, 1U, 0U, 1U } );
+        .setSubresourceRange( whole_color_image );
 }
 
-} // namespace
-
-Renderer::Renderer(
-    vlk::objs::VulkanBuffer    mesh,
-    vlk::AccelerationStructure mesh_structure,
-    vlk::AccelerationStructure scene,
-    vlk::RayTracingPipeline    pipeline,
-    Target                     target
-)
-    : mesh_( std::move( mesh ) )
-    , mesh_structure_( std::move( mesh_structure ) )
-    , scene_( std::move( scene ) )
-    , pipeline_( std::move( pipeline ) )
-    , target_( std::move( target ) )
-{
-}
-
-auto Renderer::create(
+auto create_image(
     vlk::objs::VulkanGpu const& gpu,
-    vlk::CommandPool const&     command_pool,
-    vk::Queue const             queue,
-    glm::uvec2 const            size
-) -> utils::Result< Renderer >
+    glm::uvec2 const            size,
+    vk::Format const            format,
+    vk::ImageUsageFlags const   usage
+) -> utils::Result< std::pair< vlk::objs::VulkanImage, vlk::ImageView > >
 {
-    LTB_CHECK( auto const functions, vlk::RayTracingFunctions::create( gpu.device( ) ) );
-
-    auto const box = unit_box_mesh( );
-    LTB_CHECK( auto mesh, create_mesh_buffer( gpu, box ) );
     LTB_CHECK(
-        auto mesh_structure,
-        vlk::AccelerationStructure::create_bottom_level(
+        auto image,
+        vlk::objs::VulkanImage::create(
             gpu,
-            functions,
-            command_pool,
-            queue,
-            mesh_geometry( gpu, mesh, box )
+            {
+                .image = { .extent = { size.x, size.y, 1U }, .format = format, .usage = usage },
+                .memory_properties = vk::MemoryPropertyFlagBits::eDeviceLocal,
+            }
         )
     );
-
-    auto       instances  = std::vector< vk::AccelerationStructureInstanceKHR >{ };
-    auto const transforms = test_scene_transforms( );
-    for ( auto index = 0U; index < transforms.size( ); ++index )
-    {
-        // The index tells the hit shader which surface to use.
-        instances.push_back( vlk::make_instance( mesh_structure, transforms[ index ], index ) );
-    }
     LTB_CHECK(
-        auto scene,
-        vlk::AccelerationStructure::
-            create_top_level( gpu, functions, command_pool, queue, instances )
+        auto view,
+        vlk::ImageView::
+            create( gpu.device( ), { .image = image.image( ).get( ), .format = format } )
     );
-
-    LTB_CHECK( auto pipeline, create_pipeline( gpu, functions ) );
-    write_scene_descriptors( gpu, pipeline, scene, mesh );
-
-    LTB_CHECK( auto target, create_target( gpu, command_pool, queue, size ) );
-    use_target( gpu, pipeline, target );
-
-    return Renderer{
-        std::move( mesh ),
-        std::move( mesh_structure ),
-        std::move( scene ),
-        std::move( pipeline ),
-        std::move( target ),
-    };
+    return std::pair{ std::move( image ), std::move( view ) };
 }
 
-auto Renderer::resize(
-    vlk::objs::VulkanGpu const& gpu,
-    vlk::CommandPool const&     command_pool,
-    vk::Queue const             queue,
-    glm::uvec2 const            size
-) -> utils::Result< void >
+/// \brief Moves new images into the layout they keep from then on.
+struct RecordInitialLayouts
 {
-    if ( size == target_.size )
+    vk::Image accumulation;
+    vk::Image display;
+
+    auto operator( )( vk::CommandBuffer const& commands ) const -> utils::Result< void >
     {
+        auto const write = vk::AccessFlagBits::eShaderWrite;
+        commands.pipelineBarrier(
+            vk::PipelineStageFlagBits::eTopOfPipe,
+            vk::PipelineStageFlagBits::eRayTracingShaderKHR,
+            { },
+            { },
+            { },
+            {
+                image_barrier( accumulation, vk::ImageLayout::eUndefined, { }, write ),
+                image_barrier( display, vk::ImageLayout::eUndefined, { }, write ),
+            }
+        );
         return utils::success( );
     }
+};
 
-    // Created before the old one is replaced, so a failure leaves the old one in use.
-    LTB_CHECK( auto target, create_target( gpu, command_pool, queue, size ) );
-    use_target( gpu, pipeline_, target );
-    target_ = std::move( target );
-
-    return utils::success( );
-}
-
-auto Renderer::record_trace(
-    vk::CommandBuffer const& commands,
-    TraceConstants const&    constants
-) const -> void
+/// \brief Records `count` traces with the same settings.
+struct RecordTraces
 {
-    // Whatever read the last image (a display pass or a copy back to the host) has to finish
-    // before it is overwritten.
-    commands.pipelineBarrier(
-        vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer,
-        vk::PipelineStageFlagBits::eRayTracingShaderKHR,
-        { },
-        { },
-        { },
-        target_barrier(
-            target_.image.image( ).get( ),
-            target_layout,
-            vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead,
-            vk::AccessFlagBits::eShaderWrite
-        )
-    );
+    Renderer&             renderer;
+    RenderSettings const& settings;
+    uint32                count;
 
-    pipeline_.bind( commands );
-    commands.pushConstants(
-        pipeline_.pipeline_layout( ).get( ),
-        vk::ShaderStageFlagBits::eRaygenKHR,
-        0U,
-        sizeof( constants ),
-        &constants
-    );
-    pipeline_.trace_rays( commands, vk::Extent2D{ target_.size.x, target_.size.y } );
-}
+    auto operator( )( vk::CommandBuffer const& commands ) const -> utils::Result< void >
+    {
+        for ( auto trace = 0U; trace < count; ++trace )
+        {
+            renderer.record_trace( commands, settings );
+        }
+        return utils::success( );
+    }
+};
 
-auto Renderer::record_trace_finished(
-    vk::CommandBuffer const&     commands,
-    vk::PipelineStageFlags const dst_stage,
-    vk::AccessFlags const        dst_access
-) const -> void
+/// \brief Copies the display image into a host-visible buffer.
+struct RecordReadBack
 {
-    commands.pipelineBarrier(
-        vk::PipelineStageFlagBits::eRayTracingShaderKHR,
-        dst_stage,
-        { },
-        { },
-        { },
-        target_barrier(
-            target_.image.image( ).get( ),
-            target_layout,
-            vk::AccessFlagBits::eShaderWrite,
-            dst_access
-        )
-    );
-}
+    Renderer const& renderer;
+    vk::Image       display;
+    vk::Buffer      pixel_buffer;
 
-auto Renderer::trace_and_read_pixels(
-    vlk::objs::VulkanGpu const& gpu,
-    vlk::CommandPool const&     command_pool,
-    vk::Queue const             queue,
-    TraceConstants const&       constants
-) const -> utils::Result< std::vector< uint8 > >
-{
-    auto const byte_count = vk::DeviceSize{ target_.size.x } * target_.size.y * bytes_per_pixel;
-
-    LTB_CHECK(
-        auto const pixel_buffer,
-        create_mapped_buffer( gpu, byte_count, vk::BufferUsageFlagBits::eTransferDst )
-    );
-
-    LTB_CHECK( run_commands( gpu, command_pool, queue, [ & ]( vk::CommandBuffer const& commands ) {
-        this->record_trace( commands, constants );
-        this->record_trace_finished(
+    auto operator( )( vk::CommandBuffer const& commands ) const -> utils::Result< void >
+    {
+        renderer.record_trace_finished(
             commands,
             vk::PipelineStageFlagBits::eTransfer,
             vk::AccessFlagBits::eTransferRead
         );
 
+        auto const size = renderer.size( );
+
         // The general layout can be copied from directly.
         commands.copyImageToBuffer(
-            target_.image.image( ).get( ),
-            target_layout,
-            pixel_buffer.buffer( ).get( ),
+            display,
+            Renderer::image_layout,
+            pixel_buffer,
             vk::BufferImageCopy{ }
                 .setImageSubresource( { vk::ImageAspectFlagBits::eColor, 0U, 0U, 1U } )
-                .setImageExtent( { target_.size.x, target_.size.y, 1U } )
+                .setImageExtent( { size.x, size.y, 1U } )
         );
 
         // Makes the copy visible to the host once the commands finish.
@@ -389,91 +259,261 @@ auto Renderer::trace_and_read_pixels(
             { }
         );
         return utils::success( );
-    } ) );
+    }
+};
+
+} // namespace
+
+Renderer::Renderer( GpuScene scene, vlk::RayTracingPipeline pipeline, Targets targets )
+    : scene_( std::move( scene ) )
+    , pipeline_( std::move( pipeline ) )
+    , targets_( std::move( targets ) )
+{
+}
+
+auto Renderer::create(
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue,
+    Scene const&                scene,
+    glm::uvec2 const            size
+) -> utils::Result< Renderer >
+{
+    LTB_CHECK( auto const functions, vlk::RayTracingFunctions::create( gpu.device( ) ) );
+    LTB_CHECK( auto gpu_scene, GpuScene::create( gpu, command_pool, queue, scene ) );
+
+    LTB_CHECK( auto pipeline, create_pipeline( gpu, functions ) );
+    write_scene_descriptors( gpu, pipeline, gpu_scene );
+
+    LTB_CHECK( auto targets, create_targets( gpu, command_pool, queue, size ) );
+    use_targets( gpu, pipeline, targets );
+
+    return Renderer{ std::move( gpu_scene ), std::move( pipeline ), std::move( targets ) };
+}
+
+auto Renderer::resize(
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue,
+    glm::uvec2 const            size
+) -> utils::Result< void >
+{
+    if ( size == targets_.size )
+    {
+        return utils::success( );
+    }
+
+    // Created before the old ones are replaced, so a failure leaves the old ones in use.
+    LTB_CHECK( auto targets, create_targets( gpu, command_pool, queue, size ) );
+    use_targets( gpu, pipeline_, targets );
+    targets_      = std::move( targets );
+    sample_count_ = 0U;
+
+    return utils::success( );
+}
+
+auto Renderer::record_trace( vk::CommandBuffer const& commands, RenderSettings const& settings )
+    -> void
+{
+    this->use_settings( settings );
+
+    // The last trace has to finish with the accumulation image, and whatever read the last
+    // display image (a display pass or a copy back to the host) has to finish with it.
+    using Stage = vk::PipelineStageFlagBits;
+    using enum vk::AccessFlagBits;
+    commands.pipelineBarrier(
+        Stage::eRayTracingShaderKHR | Stage::eFragmentShader | Stage::eTransfer,
+        Stage::eRayTracingShaderKHR,
+        { },
+        { },
+        { },
+        {
+            image_barrier(
+                targets_.accumulation.image.image( ).get( ),
+                image_layout,
+                eShaderWrite,
+                eShaderRead | eShaderWrite
+            ),
+            image_barrier(
+                targets_.display.image.image( ).get( ),
+                image_layout,
+                eShaderRead | eTransferRead,
+                eShaderWrite
+            ),
+        }
+    );
+
+    auto const constants = make_trace_constants( settings_, targets_.size, sample_count_ );
+
+    pipeline_.bind( commands );
+    commands.pushConstants(
+        pipeline_.pipeline_layout( ).get( ),
+        vk::ShaderStageFlagBits::eRaygenKHR,
+        0U,
+        sizeof( constants ),
+        &constants
+    );
+    pipeline_.trace_rays( commands, vk::Extent2D{ targets_.size.x, targets_.size.y } );
+
+    ++sample_count_;
+}
+
+auto Renderer::record_trace_finished(
+    vk::CommandBuffer const&     commands,
+    vk::PipelineStageFlags const dst_stage,
+    vk::AccessFlags const        dst_access
+) const -> void
+{
+    commands.pipelineBarrier(
+        vk::PipelineStageFlagBits::eRayTracingShaderKHR,
+        dst_stage,
+        { },
+        { },
+        { },
+        image_barrier(
+            targets_.display.image.image( ).get( ),
+            image_layout,
+            vk::AccessFlagBits::eShaderWrite,
+            dst_access
+        )
+    );
+}
+
+auto Renderer::render_and_read_pixels(
+    vlk::objs::VulkanGpu const& gpu,
+    vlk::CommandPool const&     command_pool,
+    vk::Queue const             queue,
+    RenderSettings const&       settings,
+    uint32 const                sample_count
+) -> utils::Result< std::vector< uint8 > >
+{
+    LTB_CHECK_VALID( sample_count > 0U, "Render at least one sample per pixel" );
+
+    this->use_settings( settings );
+
+    while ( sample_count_ < sample_count )
+    {
+        auto const count = std::min( sample_count - sample_count_, max_traces_per_submit );
+        LTB_CHECK(
+            run_commands( gpu, command_pool, queue, RecordTraces{ *this, settings, count } )
+        );
+    }
+
+    auto const byte_count
+        = vk::DeviceSize{ targets_.size.x } * targets_.size.y * display_bytes_per_pixel;
+    LTB_CHECK(
+        auto const pixel_buffer,
+        create_mapped_buffer( gpu, byte_count, vk::BufferUsageFlagBits::eTransferDst )
+    );
+    LTB_CHECK( run_commands(
+        gpu,
+        command_pool,
+        queue,
+        RecordReadBack{
+            *this,
+            targets_.display.image.image( ).get( ),
+            pixel_buffer.buffer( ).get( )
+        }
+    ) );
 
     auto pixels = std::vector< uint8 >( byte_count );
     std::memcpy( pixels.data( ), pixel_buffer.mapped_data( ), pixels.size( ) );
     return pixels;
 }
 
+auto Renderer::use_settings( RenderSettings const& settings ) -> void
+{
+    if ( settings != settings_ )
+    {
+        settings_     = settings;
+        sample_count_ = 0U;
+    }
+}
+
+auto Renderer::sample_count( ) const -> uint32
+{
+    return sample_count_;
+}
+
+auto Renderer::settings( ) const -> RenderSettings const&
+{
+    return settings_;
+}
+
 auto Renderer::size( ) const -> glm::uvec2
 {
-    return target_.size;
+    return targets_.size;
 }
 
-auto Renderer::target_view( ) const -> vk::ImageView
+auto Renderer::display_view( ) const -> vk::ImageView
 {
-    return target_.view.get( );
+    return targets_.display.view.get( );
 }
 
-auto Renderer::create_target(
+auto Renderer::create_targets(
     vlk::objs::VulkanGpu const& gpu,
     vlk::CommandPool const&     command_pool,
     vk::Queue const             queue,
     glm::uvec2 const            size
-) -> utils::Result< Target >
+) -> utils::Result< Targets >
 {
-    LTB_CHECK_VALID( ( size.x > 0U ) && ( size.y > 0U ) );
-
-    LTB_CHECK(
-        auto image,
-        vlk::objs::VulkanImage::create(
-            gpu,
-            {
-                .image = {
-                    .extent = { size.x, size.y, 1U },
-                    .format = target_format,
-                    .usage  = vk::ImageUsageFlagBits::eStorage
-                            | vk::ImageUsageFlagBits::eSampled
-                            | vk::ImageUsageFlagBits::eTransferSrc,
-                },
-                .memory_properties = vk::MemoryPropertyFlagBits::eDeviceLocal,
-            }
-        )
-    );
-    LTB_CHECK(
-        auto view,
-        vlk::ImageView::
-            create( gpu.device( ), { .image = image.image( ).get( ), .format = target_format } )
-    );
-
-    // Moved into the layout it keeps from here on.
-    LTB_CHECK( run_commands( gpu, command_pool, queue, [ & ]( vk::CommandBuffer const& commands ) {
-        commands.pipelineBarrier(
-            vk::PipelineStageFlagBits::eTopOfPipe,
-            vk::PipelineStageFlagBits::eRayTracingShaderKHR,
-            { },
-            { },
-            { },
-            target_barrier(
-                image.image( ).get( ),
-                vk::ImageLayout::eUndefined,
-                { },
-                vk::AccessFlagBits::eShaderWrite
-            )
+    if ( ( 0U == size.x ) || ( 0U == size.y ) )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "The render target must be at least 1x1 pixels, not {}x{}",
+            size.x,
+            size.y
         );
-        return utils::success( );
-    } ) );
+    }
 
-    return Target{ size, std::move( image ), std::move( view ) };
+    using enum vk::ImageUsageFlagBits;
+    LTB_CHECK( auto accumulation, create_image( gpu, size, accumulation_format, eStorage ) );
+    LTB_CHECK(
+        auto display,
+        create_image( gpu, size, display_format, eStorage | eSampled | eTransferSrc )
+    );
+
+    LTB_CHECK( run_commands(
+        gpu,
+        command_pool,
+        queue,
+        RecordInitialLayouts{ accumulation.first.image( ).get( ), display.first.image( ).get( ) }
+    ) );
+
+    return Targets{
+        .size         = size,
+        .accumulation = { std::move( accumulation.first ), std::move( accumulation.second ) },
+        .display      = { std::move( display.first ), std::move( display.second ) },
+    };
 }
 
-auto Renderer::use_target(
+auto Renderer::use_targets(
     vlk::objs::VulkanGpu const&    gpu,
     vlk::RayTracingPipeline const& pipeline,
-    Target const&                  target
+    Targets const&                 targets
 ) -> void
 {
-    auto const image_info = vk::DescriptorImageInfo{ }
-                                .setImageView( target.view.get( ) )
-                                .setImageLayout( target_layout );
+    auto const accumulation_info = vk::DescriptorImageInfo{ }
+                                       .setImageView( targets.accumulation.view.get( ) )
+                                       .setImageLayout( image_layout );
+    auto const display_info = vk::DescriptorImageInfo{ }
+                                  .setImageView( targets.display.view.get( ) )
+                                  .setImageLayout( image_layout );
 
+    auto const set = pipeline.descriptor_set( );
     gpu.device( ).get( ).updateDescriptorSets(
-        vk::WriteDescriptorSet{ }
-            .setDstSet( pipeline.descriptor_set( ) )
-            .setDstBinding( TargetBinding )
-            .setDescriptorType( vk::DescriptorType::eStorageImage )
-            .setImageInfo( image_info ),
+        {
+            vk::WriteDescriptorSet{ }
+                .setDstSet( set )
+                .setDstBinding( AccumulationBinding )
+                .setDescriptorType( vk::DescriptorType::eStorageImage )
+                .setImageInfo( accumulation_info ),
+            vk::WriteDescriptorSet{ }
+                .setDstSet( set )
+                .setDstBinding( DisplayBinding )
+                .setDescriptorType( vk::DescriptorType::eStorageImage )
+                .setImageInfo( display_info ),
+        },
         { }
     );
 }
