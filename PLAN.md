@@ -117,7 +117,7 @@ Raw downloads are cached, not committed, unless the license allows it.
   groups.
 - **Done when:** a test scene renders with normals and depth views, and accumulation converges.
 
-### 2. Visible spectral path tracer
+### 2. Visible spectral path tracer (done)
 - Hero wavelength sampling, CIE XYZ accumulation, sRGB output.
 - Lambertian, rough dielectric and rough conductor BSDFs driven by spectral tables;
   transmission with Beer–Lambert absorption; Sellmeier dispersion.
@@ -125,6 +125,22 @@ Raw downloads are cached, not committed, unless the license allows it.
 - **Done when:** a rendered Macbeth ColorChecker matches its reference sRGB values within
   tolerance, a white furnace test returns the input, and a glass prism shows dispersion.
   Unit tests cover spectrum math, color conversion and sampling.
+- Result: the GPU tests check all 24 ColorChecker patches under D65 against colour-science
+  (within 3%), white and glass furnaces, gold's Fresnel reflectance, Beer–Lambert absorption,
+  emitter luminance, and the sun seen through an SF11 prism spreading into a spectrum (blue
+  on top). Metals use measured n, k (Johnson & Christy, Rakić); glass uses SCHOTT Sellmeier
+  coefficients. Known limitations, to pick up where the scene needs them:
+  - **Sun caustics** (sunlight focused onto diffuse surfaces by mirrors and glass, e.g. a
+    prism's rainbow on the floor) are left out: a path tracer finds them only by hitting the
+    0.53° sun at random. Needs light tracing or photon mapping (Phase 6, or sooner if the
+    scene wants them).
+  - **Shadow rays treat glass as opaque**, so sunlight doesn't come through the window yet.
+    A flat pane barely moves light, so Phase 4 should let shadow rays through thin smooth
+    dielectrics with their Fresnel transmission and absorption.
+  - **No direct sampling of emitters** (only the sun), so fluorescent tubes light a room
+    noisily. Needed in Phase 4 for the interior.
+  - **Single-scattering microfacets** lose energy at high roughness (rough glass box in a
+    furnace: 2% at α = 0.1, 14% at 0.3, 32% at 0.5). Energy compensation (Kulla–Conty) later.
 
 ### 3. Material data pipeline
 - Python tool as above, with a small set of first materials: drywall/gypsum, concrete,
@@ -168,7 +184,8 @@ Raw downloads are cached, not committed, unless the license allows it.
 - **Material data gaps,** especially between ~15 µm and 1 GHz and for tissue at X-ray
   energies. Mitigation: documented models, and a visible "modeled" flag in a debug view.
 - **Noise.** Small bright sources (X-ray tube, magnetron) converge slowly. Mitigation: next
-  event estimation (direct light sampling) from phase 2.
+  event estimation (direct light sampling): the sun has it since phase 2, emitters need it in
+  phase 4.
 - **ltb-vlk's ray tracing library is new.** It only specializes a Vulkan-Hpp trait for
   headers 1.4.335–1.4.337, but builds and runs with SDK 1.4.357. Fixes go into the submodule
   on a branch.

@@ -30,6 +30,16 @@ auto uniform_sky(
     float32                       luminance_cd_m2
 ) -> Lighting;
 
+/// \brief Spectral radiance (W m^-2 sr^-1 nm^-1) with the shape of `spectrum` and the given
+///        luminance in cd m^-2. For emitters: e.g. a fluorescent tube is CIE FL2 at about
+///        10^4 cd m^-2.
+[[nodiscard( "Const computation" )]]
+auto radiance_with_luminance(
+    Spectrum const&               spectrum,
+    ColorMatchingFunctions const& cmfs,
+    float32                       luminance_cd_m2
+) -> Spectrum;
+
 /// \brief The luminance of `radiance_w_m2_sr_nm`, in cd m^-2: 683 lm/W times its integral
 ///        against the y-bar color matching function over `visible_grid`.
 [[nodiscard( "Const computation" )]]

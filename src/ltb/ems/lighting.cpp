@@ -72,9 +72,16 @@ auto uniform_sky(
     float32 const                 luminance
 ) -> Lighting
 {
-    return {
-        .sky_radiance_w_m2_sr_nm = scaled( spectrum, luminance / luminance_cd_m2( spectrum, cmfs ) )
-    };
+    return { .sky_radiance_w_m2_sr_nm = radiance_with_luminance( spectrum, cmfs, luminance ) };
+}
+
+auto radiance_with_luminance(
+    Spectrum const&               spectrum,
+    ColorMatchingFunctions const& cmfs,
+    float32 const                 luminance
+) -> Spectrum
+{
+    return scaled( spectrum, luminance / luminance_cd_m2( spectrum, cmfs ) );
 }
 
 } // namespace ltb::ems

@@ -43,6 +43,13 @@ struct ColorMatchingFunctions
     Spectrum z_bar = { };
 };
 
+/// \brief A complex refractive index n + ik over wavelength.
+struct ComplexIor
+{
+    Spectrum n = { };
+    Spectrum k = { };
+};
+
 /// \brief Reference spectra the renderer and its tests use, generated into `res/spectra` by
 ///        `tools/spectra/generate_spectra.py` (whose header lists the sources).
 struct StandardSpectra
@@ -65,6 +72,11 @@ struct StandardSpectra
 
     /// \brief The BabelColor average ColorChecker reflectances (0 to 1), in chart order.
     std::vector< NamedSpectrum > colorchecker;
+
+    /// \brief Measured optical constants of metals at room temperature.
+    ComplexIor gold;
+    ComplexIor silver;
+    ComplexIor aluminum;
 };
 
 /// \brief Loads the standard spectra from `directory`.

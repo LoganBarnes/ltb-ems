@@ -5,6 +5,7 @@
 
 // standard
 #include <algorithm>
+#include <array>
 #include <format>
 #include <ranges>
 
@@ -94,6 +95,13 @@ auto pack_lighting( PackedScene& packed, Lighting const& lighting ) -> void
     }
 }
 
+/// \brief Whether `spectrum` changes over the visible range.
+auto varies( Spectrum const& spectrum ) -> bool
+{
+    auto const [ lowest, highest ] = std::ranges::minmax( sample( spectrum, visible_grid ) );
+    return ( highest - lowest ) > 1e-6F;
+}
+
 /// \brief Appends a material's spectra and returns the record that points to them.
 struct PackMaterial
 {
@@ -101,12 +109,57 @@ struct PackMaterial
 
     auto operator( )( Material const& material ) const -> MaterialRecord
     {
+        auto const dispersive
+            = ( Surface::Dielectric == material.surface ) && varies( material.ior_n );
         return {
-            .albedo_spectrum = append_spectrum( packed, material.albedo ),
-            .reflectivity    = material.reflectivity,
+            .surface             = static_cast< uint32 >( material.surface ),
+            .albedo_spectrum     = append_spectrum( packed, material.albedo ),
+            .ior_n_spectrum      = append_spectrum( packed, material.ior_n ),
+            .ior_k_spectrum      = append_spectrum( packed, material.ior_k ),
+            .absorption_spectrum = append_spectrum( packed, material.absorption_per_m ),
+            .emission_spectrum   = append_spectrum( packed, material.emission_w_m2_sr_nm ),
+            .roughness           = material.roughness,
+            .flags               = dispersive ? dispersive_flag : 0U,
         };
     }
 };
+
+auto validate_material( Material const& material ) -> utils::Result< void >
+{
+    auto const spectra = std::array{
+        std::pair{ &material.albedo, "albedo" },
+        std::pair{ &material.ior_n, "refractive index (n)" },
+        std::pair{ &material.ior_k, "extinction coefficient (k)" },
+        std::pair{ &material.absorption_per_m, "absorption" },
+        std::pair{ &material.emission_w_m2_sr_nm, "emission" },
+    };
+    for ( auto const& [ spectrum, what ] : spectra )
+    {
+        LTB_CHECK( validate_spectrum(
+            *spectrum,
+            std::format( "{} of material '{}'", what, material.name )
+        ) );
+    }
+    if ( ( material.roughness < 0.0F ) || ( material.roughness > 1.0F ) )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "Material '{}' has roughness {}, but it must be from 0 to 1",
+            material.name,
+            material.roughness
+        );
+    }
+    if ( ( Surface::Dielectric == material.surface )
+         && std::ranges::any_of( material.ior_n.values, []( float32 const n ) {
+                return n <= 0.0F;
+            } ) )
+    {
+        return LTB_MAKE_UNEXPECTED_ERROR(
+            "Dielectric material '{}' needs a positive refractive index",
+            material.name
+        );
+    }
+    return utils::success( );
+}
 
 } // namespace
 
@@ -126,10 +179,7 @@ auto validate_scene( Scene const& scene ) -> utils::Result< void >
 
     for ( auto const& material : scene.materials )
     {
-        LTB_CHECK( validate_spectrum(
-            material.albedo,
-            std::format( "albedo of material '{}'", material.name )
-        ) );
+        LTB_CHECK( validate_material( material ) );
     }
     LTB_CHECK( validate_spectrum( scene.lighting.sky_radiance_w_m2_sr_nm, "sky radiance" ) );
     if ( auto const& sun = scene.lighting.sun )

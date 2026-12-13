@@ -10,6 +10,8 @@ Sources:
 - Solar spectral irradiance: ASTM G173-03 reference spectra (derived from SMARTS 2.9.2), as
   distributed by pvlib-python (BSD-3-Clause). Download with `--download` or place
   `ASTMG173.csv` in `cache/`.
+- Metal optical constants (complex refractive index n + ik): the refractiveindex.info database
+  (M. N. Polyanskiy, CC0 1.0), files named in METALS below. Download with `--download`.
 
 Run from this directory:  uv run python generate_spectra.py
 """
@@ -32,6 +34,15 @@ TEST_DATA_DIR = ROOT / "tests" / "data"
 CACHE_DIR = HERE / "cache"
 
 G173_URL = "https://raw.githubusercontent.com/pvlib/pvlib-python/main/pvlib/data/ASTMG173.csv"
+
+REFRACTIVEINDEX_URL = "https://raw.githubusercontent.com/polyanskiy/refractiveindex.info-database/master/database/data/main"
+
+# Output name: (database path, reference).
+METALS = {
+    "gold": ("Au/nk/Johnson.yml", "P. B. Johnson and R. W. Christy, Phys. Rev. B 6, 4370 (1972)"),
+    "silver": ("Ag/nk/Johnson.yml", "P. B. Johnson and R. W. Christy, Phys. Rev. B 6, 4370 (1972)"),
+    "aluminum": ("Al/nk/Rakic.yml", "A. D. Rakic, Appl. Opt. 34, 4755 (1995)"),
+}
 
 # The renderer's visible range (`ltb::ems::visible_grid`), sampled every nanometer.
 VISIBLE_NM = np.arange(380.0, 781.0, 1.0)
@@ -110,6 +121,41 @@ def write_solar(download):
     )
 
 
+def read_tabulated_nk(database_path, download):
+    """The `tabulated nk` block of a refractiveindex.info file: wavelength (um), n, k rows."""
+    path = CACHE_DIR / database_path.replace("/", "_")
+    if not path.exists():
+        if not download:
+            raise SystemExit(f"Missing {path}: run with --download")
+        CACHE_DIR.mkdir(exist_ok=True)
+        urllib.request.urlretrieve(f"{REFRACTIVEINDEX_URL}/{database_path}", path)
+
+    lines = path.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if "type: tabulated nk" in line)
+    rows = []
+    for line in lines[start + 2:]:
+        fields = line.split()
+        if len(fields) != 3:
+            break
+        rows.append([float(field) for field in fields])
+    data = np.array(rows)
+    return data[:, 0] * 1000.0, data[:, 1], data[:, 2]
+
+
+def write_metals(download):
+    for name, (database_path, reference) in METALS.items():
+        wavelengths_nm, n, k = read_tabulated_nk(database_path, download)
+        write_table(
+            SPECTRA_DIR / f"metal_{name}_nk.csv",
+            [
+                f"Complex refractive index n + ik of {name} at room temperature.",
+                f"Source: {reference}, via the refractiveindex.info database ({database_path}, CC0 1.0).",
+            ],
+            ["wavelength_nm", "n", "k"],
+            [wavelengths_nm, n, k],
+        )
+
+
 def colorchecker():
     return colour.SDS_COLOURCHECKERS["BabelColor Average"]
 
@@ -181,6 +227,7 @@ def main():
     write_cmfs()
     write_illuminants()
     write_solar(arguments.download)
+    write_metals(arguments.download)
     write_colorchecker()
     write_expected_colorchecker_srgb()
 

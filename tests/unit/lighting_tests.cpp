@@ -60,6 +60,20 @@ TEST_F( LightingTest, UniformSkyHasTheRequestedLuminance )
     );
 }
 
+TEST_F( LightingTest, RadianceWithLuminanceKeepsTheSpectrumsShape )
+{
+    auto const& fl2      = spectra_.illuminant_fl2;
+    auto const  radiance = radiance_with_luminance( fl2, spectra_.cie_1931, 10000.0F );
+
+    EXPECT_NEAR( luminance_cd_m2( radiance, spectra_.cie_1931 ) / 10000.0F, 1.0F, 1e-5F );
+    // Mercury's 546 nm line is far above the phosphor continuum at 520 nm.
+    EXPECT_NEAR(
+        evaluate( radiance, 546.0F ) / evaluate( radiance, 520.0F ),
+        evaluate( fl2, 546.0F ) / evaluate( fl2, 520.0F ),
+        1e-4F
+    );
+}
+
 TEST_F( LightingTest, DaylightSunIsTheDirectSpectrum )
 {
     auto const lighting = daylight( spectra_, { 0.0F, 0.0F, 1.0F } );

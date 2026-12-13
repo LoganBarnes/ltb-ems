@@ -27,16 +27,41 @@ struct TriangleMesh
     std::vector< uint32 >    indices   = { };
 };
 
-/// \brief How a surface reflects light.
+/// \brief How a surface interacts with light. Must match `scene.glsl`.
+enum class Surface : uint32
+{
+    /// \brief Scatters the light it doesn't absorb equally in every direction (Lambertian).
+    Diffuse,
+    /// \brief A metal: reflects (Fresnel, complex refractive index), transmits nothing.
+    Conductor,
+    /// \brief Glass, water, plastic: reflects and refracts (Fresnel), and absorbs inside.
+    Dielectric,
+};
+
+/// \brief What a surface is made of. Which spectra matter depends on the surface type.
 struct Material
 {
-    std::string name = { };
+    std::string name    = { };
+    Surface     surface = Surface::Diffuse;
 
-    /// \brief The fraction of light reflected at each wavelength (0 to 1).
+    /// \brief Diffuse: the fraction of light reflected at each wavelength (0 to 1).
     Spectrum albedo = constant_spectrum( 0.8F );
 
-    /// \brief The fraction of reflections that are mirror-like (0 matte, 1 mirror).
-    float32 reflectivity = 0.0F;
+    /// \brief Conductor and dielectric: the real part of the refractive index.
+    Spectrum ior_n = constant_spectrum( 1.5F );
+
+    /// \brief Conductor: the imaginary part of the refractive index (extinction coefficient).
+    Spectrum ior_k = constant_spectrum( 0.0F );
+
+    /// \brief Dielectric: how quickly light is absorbed inside (Beer-Lambert), m^-1.
+    Spectrum absorption_per_m = constant_spectrum( 0.0F );
+
+    /// \brief Light the surface emits in every direction, W m^-2 sr^-1 nm^-1.
+    Spectrum emission_w_m2_sr_nm = constant_spectrum( 0.0F );
+
+    /// \brief Conductor and dielectric: GGX microfacet roughness alpha (0 is smooth, 1 is
+    ///        very rough).
+    float32 roughness = 0.0F;
 };
 
 /// \brief A light source so far away that its rays are parallel.
@@ -99,17 +124,27 @@ struct InstanceRecord
 
 static_assert( sizeof( InstanceRecord ) == 16U, "Must match InstanceRecord in scene.glsl" );
 
+/// \brief `MaterialRecord::flags`: the refractive index changes with wavelength, so light
+///        of different wavelengths refracts in different directions.
+inline constexpr auto dispersive_flag = 1U;
+
 /// \brief A material as the shaders read it. Matches `MaterialRecord` in `scene.glsl`.
 struct MaterialRecord
 {
-    /// \brief The index of the albedo in the packed spectra.
-    uint32  albedo_spectrum = 0U;
-    float32 reflectivity    = 0.0F;
-    uint32  padding0        = 0U;
-    uint32  padding1        = 0U;
+    uint32 surface = 0U;
+
+    /// \brief Indices in the packed spectra.
+    uint32 albedo_spectrum     = 0U;
+    uint32 ior_n_spectrum      = 0U;
+    uint32 ior_k_spectrum      = 0U;
+    uint32 absorption_spectrum = 0U;
+    uint32 emission_spectrum   = 0U;
+
+    float32 roughness = 0.0F;
+    uint32  flags     = 0U;
 };
 
-static_assert( sizeof( MaterialRecord ) == 16U, "Must match MaterialRecord in scene.glsl" );
+static_assert( sizeof( MaterialRecord ) == 32U, "Must match MaterialRecord in scene.glsl" );
 
 /// \brief The lighting as the shaders read it. Matches `LightingRecord` in `scene.glsl`.
 struct LightingRecord
@@ -151,7 +186,7 @@ struct PackedScene
     LightingRecord                lighting  = { };
 
     /// \brief `visible_grid.count` values per spectrum, in `PackedSpectrum` order, then each
-    ///        material's albedo.
+    ///        material's spectra.
     std::vector< float32 > spectra = { };
 };
 

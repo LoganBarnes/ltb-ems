@@ -32,16 +32,16 @@ void main() {
     vec3 p1 = vertex_position(instance, 1);
     vec3 p2 = vertex_position(instance, 2);
 
-    // Normals are transformed by the inverse transpose of the instance's matrix.
+    // Normals are transformed by the inverse transpose of the instance's matrix. Triangles
+    // wind counterclockwise seen from outside, so this one points out.
     vec3 object_normal = cross(p1 - p0, p2 - p0);
     vec3 normal        = normalize((object_normal * gl_WorldToObjectEXT).xyz);
-    if (dot(normal, gl_WorldRayDirectionEXT) > 0.0) {
-        normal = -normal;
-    }
+    bool entering      = dot(normal, gl_WorldRayDirectionEXT) < 0.0;
 
     payload.hit          = true;
     payload.distance     = gl_HitTEXT;
     payload.position     = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
-    payload.normal       = normal;
+    payload.normal       = entering ? normal : -normal;
     payload.material     = instance.material;
+    payload.entering     = entering;
 }

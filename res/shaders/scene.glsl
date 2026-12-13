@@ -8,11 +8,24 @@ struct InstanceRecord {
     uint padding;
 };
 
+// Matches `ltb::ems::Surface`.
+const uint diffuse_surface    = 0;
+const uint conductor_surface  = 1;
+const uint dielectric_surface = 2;
+
+// `MaterialRecord::flags`, matching `ltb::ems::dispersive_flag`.
+const uint dispersive_flag = 1;
+
 struct MaterialRecord {
-    uint  albedo_spectrum; // Index in the packed spectra.
-    float reflectivity;    // The fraction of reflections that are mirror-like.
-    uint  padding0;
-    uint  padding1;
+    uint  surface;
+    // Indices in the packed spectra.
+    uint  albedo_spectrum;     // Diffuse reflectance.
+    uint  ior_n_spectrum;      // Refractive index, real part.
+    uint  ior_k_spectrum;      // Refractive index, imaginary part (conductors).
+    uint  absorption_spectrum; // Absorption coefficient inside, m^-1 (dielectrics).
+    uint  emission_spectrum;   // W m^-2 sr^-1 nm^-1.
+    float roughness;           // GGX alpha.
+    uint  flags;
 };
 
 struct LightingRecord {

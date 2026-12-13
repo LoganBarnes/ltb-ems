@@ -9,10 +9,12 @@
 // project
 #include "ray_tracing_gpu_fixture.hpp"
 #include "ltb/ems/lighting.hpp"
+#include "ltb/ems/optics.hpp"
 #include "ltb/ems/renderer.hpp"
 #include "ltb/ems/test_scene.hpp"
 
 // external
+#include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 // standard
@@ -110,15 +112,54 @@ private:
     std::optional< StandardSpectra > spectra_ = std::nullopt;
 };
 
-/// \brief A box with the given albedo in a uniform sky, seen from the side with sky around it.
-auto furnace_scene( Spectrum const& albedo, Lighting lighting ) -> Scene
+/// \brief A unit box of `material` in a uniform sky, at the origin.
+auto furnace_scene( Material material, Lighting lighting ) -> Scene
 {
     return {
         .meshes    = { unit_box_mesh( ) },
-        .materials = { { .name = "furnace", .albedo = albedo } },
+        .materials = { std::move( material ) },
         .instances = { { .mesh = 0U, .material = 0U } },
         .lighting  = std::move( lighting ),
     };
+}
+
+/// \brief A unit box with the given albedo in a uniform sky.
+auto furnace_scene( Spectrum const& albedo, Lighting lighting ) -> Scene
+{
+    return furnace_scene( Material{ .name = "furnace", .albedo = albedo }, std::move( lighting ) );
+}
+
+/// \brief Looking at the furnace box face-on from 4 m, with sky all around it, at an exposure
+///        that shows `sky_luminance` as `sky_display`.
+auto furnace_settings( float32 const sky_luminance, float32 const sky_display ) -> RenderSettings
+{
+    return {
+        .view           = { .eye = { 0.0F, -4.0F, 0.0F }, .look_at = { 0.0F, 0.0F, 0.0F } },
+        .exposure_ev100 = exposure_for( sky_luminance, sky_display ),
+    };
+}
+
+/// \brief The linear sRGB display value of spectral radiance `radiance` at `ev100`,
+///        computed on the CPU.
+auto expected_display(
+    Spectrum const&               radiance,
+    ColorMatchingFunctions const& cmfs,
+    float32 const                 ev100
+) -> glm::vec3
+{
+    auto const xyz = luminous_efficacy_lm_w
+                   * glm::vec3(
+                         integrate_product( radiance, cmfs.x_bar, visible_grid ),
+                         integrate_product( radiance, cmfs.y_bar, visible_grid ),
+                         integrate_product( radiance, cmfs.z_bar, visible_grid )
+                   );
+    // IEC 61966-2-1, as rows.
+    auto const linear = glm::vec3(
+        glm::dot( glm::vec3( 3.2406F, -1.5372F, -0.4986F ), xyz ),
+        glm::dot( glm::vec3( -0.9689F, 1.8758F, 0.0415F ), xyz ),
+        glm::dot( glm::vec3( 0.0557F, -0.2040F, 1.0570F ), xyz )
+    );
+    return linear * exposure_scale( ev100 );
 }
 
 TEST_F( SpectralRenderingTest, WhiteFurnaceConservesEnergy )
@@ -157,6 +198,140 @@ TEST_F( SpectralRenderingTest, WhiteFurnaceConservesEnergy )
     ASSERT_FALSE( grey.empty( ) );
     auto const grey_box = average_linear( grey, size, center, 2 );
     EXPECT_NEAR( grey_box.g / white_sky.g, 0.5F, 0.01F );
+}
+
+TEST_F( SpectralRenderingTest, ClearGlassConservesEnergy )
+{
+    constexpr auto size   = glm::uvec2{ 32U, 32U };
+    auto const     sky    = uniform_sky( constant_spectrum( 1.0F ), spectra( ).cie_1931, 100.0F );
+    auto const     center = glm::ivec2( size / 2U );
+
+    // Every path through or off non-absorbing glass ends in the sky, so a smooth glass box
+    // looks exactly like the sky.
+    auto glass = Material{
+        .name    = "glass",
+        .surface = Surface::Dielectric,
+        .ior_n   = constant_spectrum( 1.5F )
+    };
+    auto const smooth
+        = render( furnace_scene( glass, sky ), furnace_settings( 100.0F, 0.5F ), size, 1024U );
+    ASSERT_FALSE( smooth.empty( ) );
+    auto const smooth_box = average_linear( smooth, size, center, 2 );
+    auto const smooth_sky = average_linear( smooth, size, { 2, 2 }, 1 );
+    EXPECT_NEAR( smooth_box.g / smooth_sky.g, 1.0F, 0.01F );
+
+    // Rough microfacets lose some light (paths that would scatter between microfacets end),
+    // but never gain any. Inside the box the light meets the surface many times, so the loss
+    // adds up: about 2% at this roughness, 14% at 0.3 and 32% at 0.5.
+    glass.roughness = 0.1F;
+    auto const rough
+        = render( furnace_scene( glass, sky ), furnace_settings( 100.0F, 0.5F ), size, 1024U );
+    ASSERT_FALSE( rough.empty( ) );
+    auto const rough_ratio = average_linear( rough, size, center, 2 ).g / smooth_sky.g;
+    EXPECT_GT( rough_ratio, 0.95F );
+    EXPECT_LT( rough_ratio, 1.01F );
+}
+
+TEST_F( SpectralRenderingTest, SmoothGoldReflectsItsFresnelReflectance )
+{
+    constexpr auto size = glm::uvec2{ 32U, 32U };
+    auto const&    cmfs = spectra( ).cie_1931;
+    auto const     sky  = uniform_sky( constant_spectrum( 1.0F ), cmfs, 100.0F );
+
+    auto const gold = Material{
+        .name    = "gold",
+        .surface = Surface::Conductor,
+        .ior_n   = spectra( ).gold.n,
+        .ior_k   = spectra( ).gold.k,
+    };
+    auto const settings = furnace_settings( 100.0F, 0.5F );
+    auto const pixels   = render( furnace_scene( gold, sky ), settings, size, 1024U );
+    ASSERT_FALSE( pixels.empty( ) );
+
+    // Face-on, the box reflects the sky behind the camera at normal incidence.
+    auto reflected = Spectrum{ };
+    for ( auto index = 0U; index < visible_grid.count; ++index )
+    {
+        auto const wavelength
+            = visible_grid.first_nm + ( static_cast< float32 >( index ) * visible_grid.step_nm );
+        reflected.wavelengths_nm.push_back( wavelength );
+        reflected.values.push_back(
+            evaluate( sky.sky_radiance_w_m2_sr_nm, wavelength )
+            * fresnel_conductor(
+                1.0F,
+                evaluate( gold.ior_n, wavelength ),
+                evaluate( gold.ior_k, wavelength )
+            )
+        );
+    }
+
+    auto const expected
+        = glm::clamp( expected_display( reflected, cmfs, settings.exposure_ev100 ), 0.0F, 1.0F );
+    auto const rendered = average_linear( pixels, size, glm::ivec2( size / 2U ), 2 );
+    EXPECT_NEAR( rendered.r, expected.r, 0.02F * expected.r + 0.004F );
+    EXPECT_NEAR( rendered.g, expected.g, 0.02F * expected.g + 0.004F );
+    EXPECT_NEAR( rendered.b, expected.b, 0.02F * expected.b + 0.004F );
+
+    // Gold: much more red than blue.
+    EXPECT_GT( rendered.r, 2.0F * rendered.b );
+}
+
+TEST_F( SpectralRenderingTest, AbsorptionFollowsBeerLambert )
+{
+    constexpr auto size             = glm::uvec2{ 32U, 32U };
+    constexpr auto absorption_per_m = 2.0F;
+    auto const     sky = uniform_sky( constant_spectrum( 1.0F ), spectra( ).cie_1931, 100.0F );
+
+    // A refractive index of 1 neither reflects nor bends light, so the box only absorbs: the
+    // sky seen through its 1 m depth is dimmed by exp(-2).
+    auto const absorber = Material{
+        .name             = "absorber",
+        .surface          = Surface::Dielectric,
+        .ior_n            = constant_spectrum( 1.0F ),
+        .absorption_per_m = constant_spectrum( absorption_per_m ),
+    };
+    auto const pixels
+        = render( furnace_scene( absorber, sky ), furnace_settings( 100.0F, 0.5F ), size, 256U );
+    ASSERT_FALSE( pixels.empty( ) );
+
+    auto const box    = average_linear( pixels, size, glm::ivec2( size / 2U ), 2 );
+    auto const behind = average_linear( pixels, size, { 2, 2 }, 1 );
+    EXPECT_NEAR( box.g / behind.g, std::exp( -absorption_per_m ), 0.01F );
+}
+
+TEST_F( SpectralRenderingTest, EmittersShowTheirLuminance )
+{
+    // A black box that glows like a fluorescent tube (CIE FL2), in a black sky.
+    constexpr auto size      = glm::uvec2{ 32U, 32U };
+    constexpr auto luminance = 5000.0F;
+    auto const&    cmfs      = spectra( ).cie_1931;
+    auto const     emission = radiance_with_luminance( spectra( ).illuminant_fl2, cmfs, luminance );
+
+    auto const lamp = Material{
+        .name                = "lamp",
+        .albedo              = constant_spectrum( 0.0F ),
+        .emission_w_m2_sr_nm = emission
+    };
+    auto const settings = furnace_settings( luminance, 0.5F );
+    auto const pixels   = render(
+        furnace_scene( lamp, Lighting{ .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ) } ),
+        settings,
+        size,
+        1024U
+    );
+    ASSERT_FALSE( pixels.empty( ) );
+
+    auto const expected
+        = glm::clamp( expected_display( emission, cmfs, settings.exposure_ev100 ), 0.0F, 1.0F );
+    auto const rendered = average_linear( pixels, size, glm::ivec2( size / 2U ), 2 );
+    EXPECT_NEAR( rendered.r, expected.r, 0.02F * expected.r + 0.004F );
+    EXPECT_NEAR( rendered.g, expected.g, 0.02F * expected.g + 0.004F );
+    EXPECT_NEAR( rendered.b, expected.b, 0.02F * expected.b + 0.004F );
+
+    auto const luma
+        = ( 0.2126F * rendered.r ) + ( 0.7152F * rendered.g ) + ( 0.0722F * rendered.b );
+    EXPECT_NEAR( luma, 0.5F, 0.01F );
+    EXPECT_EQ( average_linear( pixels, size, { 2, 2 }, 1 ), glm::vec3( 0.0F ) );
 }
 
 struct ExpectedPatch
@@ -273,6 +448,107 @@ TEST_F( SpectralRenderingTest, ColorCheckerUnderD65MatchesColourScience )
         EXPECT_NEAR( rendered.g, target.g, allowed.g ) << patch.name;
         EXPECT_NEAR( rendered.b, target.b, allowed.b ) << patch.name;
     }
+}
+
+/// \brief The average linear sRGB of row `y`'s lit pixels (any channel above `threshold`), and
+///        how many there are.
+auto lit_pixels_in_row(
+    std::vector< uint8 > const& pixels,
+    glm::uvec2 const            size,
+    uint32 const                y,
+    uint8 const                 threshold
+) -> std::pair< glm::vec3, uint32 >
+{
+    auto sum   = glm::vec3( 0.0F );
+    auto count = 0U;
+    for ( auto x = 0U; x < size.x; ++x )
+    {
+        auto const index = ( ( static_cast< size_t >( y ) * size.x ) + x ) * 4UZ;
+        if ( std::max( { pixels[ index ], pixels[ index + 1UZ ], pixels[ index + 2UZ ] } )
+             > threshold )
+        {
+            sum += glm::vec3(
+                srgb_to_linear( pixels[ index ] ),
+                srgb_to_linear( pixels[ index + 1UZ ] ),
+                srgb_to_linear( pixels[ index + 2UZ ] )
+            );
+            ++count;
+        }
+    }
+    return { count > 0U ? sum / static_cast< float32 >( count ) : sum, count };
+}
+
+TEST_F( SpectralRenderingTest, PrismSpreadsTheSunIntoASpectrum )
+{
+    // An SF11 prism with a 60 degree apex pointing up (+z), running along y, at the origin.
+    // The camera looks up through its left face at 33 degrees, close to minimum deviation.
+    auto const prism_from_unit
+        = glm::scale( glm::mat4( 1.0F ), glm::vec3( 1.0F, 2.0F, std::sqrt( 0.75F ) ) );
+    auto const left_normal    = glm::vec3( -std::sqrt( 0.75F ), 0.0F, 0.5F );
+    auto const right_normal   = glm::vec3( +std::sqrt( 0.75F ), 0.0F, 0.5F );
+    auto const elevation      = glm::radians( 33.0F );
+    auto const view_direction = glm::vec3( std::cos( elevation ), 0.0F, std::sin( elevation ) );
+
+    // Snell's law through both faces at 550 nm gives where the sun has to be to be seen
+    // through the middle of the image in green light.
+    auto const n       = sellmeier_ior( schott_sf11, 550.0F );
+    auto const inside  = glm::refract( view_direction, left_normal, 1.0F / n );
+    auto const leaving = glm::refract( inside, -right_normal, n );
+    ASSERT_GT( glm::length( leaving ), 0.5F ) << "Total internal reflection";
+
+    auto scene = Scene{
+        .meshes = { triangular_prism_mesh( ) },
+        .materials
+        = { { .name = "SF11", .surface = Surface::Dielectric, .ior_n = sellmeier_ior( schott_sf11 ) } },
+        .instances = { { .mesh = 0U, .material = 0U, .world_from_object = prism_from_unit } },
+        .lighting  = {
+             .sun
+            = Sun{ .direction_to_sun = leaving, .irradiance_w_m2_nm = spectra( ).solar_direct_w_m2_nm },
+             .sky_radiance_w_m2_sr_nm = constant_spectrum( 0.0F ),
+        },
+    };
+
+    constexpr auto size = glm::uvec2{ 160U, 160U };
+    auto const     settings = RenderSettings{
+            .view = {
+                .eye      = -4.0F * view_direction,
+                .look_at  = { 0.0F, 0.0F, 0.0F },
+                .vertical = { 0.0F, 0.0F, 1.0F },
+                .fov_y    = glm::radians( 16.0F ),
+        },
+            .exposure_ev100 = 29.0F,
+    };
+    auto const pixels = render( scene, settings, size, 1024U );
+    ASSERT_FALSE( pixels.empty( ) );
+
+    // The rows where the sun shows, top to bottom.
+    constexpr auto threshold = uint8{ 40U };
+    auto           lit_rows  = std::vector< std::pair< uint32, glm::vec3 > >{ };
+    auto           widest    = 0U;
+    for ( auto y = 0U; y < size.y; ++y )
+    {
+        auto const [ color, count ] = lit_pixels_in_row( pixels, size, y, threshold );
+        if ( count > 0U )
+        {
+            lit_rows.emplace_back( y, color );
+            widest = std::max( widest, count );
+        }
+    }
+    ASSERT_GE( lit_rows.size( ), 4U ) << "The sun isn't seen through the prism";
+
+    // Spread into a strip several times taller than the sun is wide.
+    EXPECT_GT( lit_rows.size( ), 3U * widest );
+
+    // Blue bends the most, so it comes from higher up: blue at the top, red at the bottom.
+    auto const& top    = lit_rows.front( ).second;
+    auto const& bottom = lit_rows.back( ).second;
+    EXPECT_GT( top.b, top.r ) << "top row " << lit_rows.front( ).first;
+    EXPECT_GT( bottom.r, bottom.b ) << "bottom row " << lit_rows.back( ).first;
+
+    // And the middle of the image is green, where the sun was put for 550 nm.
+    auto const middle = average_linear( pixels, size, glm::ivec2( size / 2U ), 1 );
+    EXPECT_GT( middle.g, middle.r );
+    EXPECT_GT( middle.g, middle.b );
 }
 
 } // namespace

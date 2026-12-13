@@ -73,6 +73,39 @@ TEST( TestSceneTest, BoxesStandOnTheFloor )
     }
 }
 
+/// \brief Whether every triangle of `mesh` winds counterclockwise seen from outside, so its
+///        normal points away from the (convex) mesh's center. The shaders rely on it to tell a
+///        ray entering a surface from one leaving.
+auto winds_outward( TriangleMesh const& mesh ) -> testing::AssertionResult
+{
+    auto center = glm::vec3( 0.0F );
+    for ( auto const& position : mesh.positions )
+    {
+        center += position;
+    }
+    center /= static_cast< float32 >( mesh.positions.size( ) );
+
+    for ( auto first = 0UZ; first + 2UZ < mesh.indices.size( ); first += 3UZ )
+    {
+        auto const& p0     = mesh.positions[ mesh.indices[ first ] ];
+        auto const& p1     = mesh.positions[ mesh.indices[ first + 1UZ ] ];
+        auto const& p2     = mesh.positions[ mesh.indices[ first + 2UZ ] ];
+        auto const  normal = glm::cross( p1 - p0, p2 - p0 );
+        if ( glm::dot( normal, ( ( p0 + p1 + p2 ) / 3.0F ) - center ) <= 0.0F )
+        {
+            return testing::AssertionFailure( )
+                << "triangle " << ( first / 3UZ ) << " winds inward";
+        }
+    }
+    return testing::AssertionSuccess( );
+}
+
+TEST( TestSceneTest, MeshesWindOutward )
+{
+    EXPECT_TRUE( winds_outward( unit_box_mesh( ) ) );
+    EXPECT_TRUE( winds_outward( triangular_prism_mesh( ) ) );
+}
+
 TEST( TestSceneTest, BoxOnFloorHasTheRequestedSize )
 {
     auto const transform = box_on_floor( { 1.0F, 2.0F }, { 0.5F, 2.0F, 3.0F }, 90.0F );

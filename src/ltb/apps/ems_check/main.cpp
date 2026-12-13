@@ -41,6 +41,12 @@ struct CheckOptions
     /// \brief The camera's angle around the scene, in degrees.
     float32 yaw_degrees = 30.0F;
 
+    /// \brief The camera's angle above the horizon in degrees.
+    float32 pitch_degrees = glm::degrees( OrbitCamera{ }.pitch );
+
+    /// \brief The camera's distance from the scene's center in meters.
+    float32 distance = OrbitCamera{ }.distance;
+
     std::optional< std::filesystem::path > screenshot = std::nullopt;
 };
 
@@ -83,8 +89,10 @@ auto run_check( CheckOptions const& options ) -> utils::Result< void >
         Renderer::create( gpu, command_pool, queue, scene, spectra.cie_1931, options.size )
     );
 
-    auto camera = OrbitCamera{ };
-    camera.yaw  = glm::radians( options.yaw_degrees );
+    auto camera     = OrbitCamera{ };
+    camera.yaw      = glm::radians( options.yaw_degrees );
+    camera.pitch    = glm::radians( options.pitch_degrees );
+    camera.distance = options.distance;
 
     auto const settings = RenderSettings{
         .view           = to_view( camera ),
@@ -156,6 +164,8 @@ auto parse_options( int32 const argc, char const* const* const argv )
         ( "view", "What to show: shaded, normals or depth", cxxopts::value< std::string >( )->default_value( "shaded" ) )
         ( "ev", "Exposure value at ISO 100 (15 suits a sunny day)", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.exposure_ev100 ) ) )
         ( "yaw", "Camera angle around the scene in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.yaw_degrees ) ) )
+        ( "pitch", "Camera angle above the horizon in degrees", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.pitch_degrees ) ) )
+        ( "distance", "Camera distance from the scene's center in meters", cxxopts::value< float32 >( )->default_value( std::to_string( defaults.distance ) ) )
         ( "screenshot", "Write the image to this PNG file", cxxopts::value< std::string >( ) )
         ( "h,help", "Print usage" );
     // clang-format on
@@ -174,6 +184,8 @@ auto parse_options( int32 const argc, char const* const* const argv )
         options.size = { result[ "width" ].as< uint32 >( ), result[ "height" ].as< uint32 >( ) };
         options.sample_count   = result[ "samples" ].as< uint32 >( );
         options.yaw_degrees    = result[ "yaw" ].as< float32 >( );
+        options.pitch_degrees  = result[ "pitch" ].as< float32 >( );
+        options.distance       = result[ "distance" ].as< float32 >( );
         options.exposure_ev100 = result[ "ev" ].as< float32 >( );
         LTB_CHECK( options.view_mode, parse_view_mode( result[ "view" ].as< std::string >( ) ) );
         if ( result.count( "screenshot" ) > 0U )

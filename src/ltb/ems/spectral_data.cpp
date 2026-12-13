@@ -168,6 +168,20 @@ auto find_spectrum( std::vector< NamedSpectrum > const& spectra, std::string_vie
     return found->spectrum;
 }
 
+namespace
+{
+
+auto read_complex_ior( std::filesystem::path const& file ) -> utils::Result< ComplexIor >
+{
+    LTB_CHECK( auto const columns, read_spectra_csv( file ) );
+    auto ior = ComplexIor{ };
+    LTB_CHECK( ior.n, find_spectrum( columns, "n" ) );
+    LTB_CHECK( ior.k, find_spectrum( columns, "k" ) );
+    return ior;
+}
+
+} // namespace
+
 auto load_standard_spectra( std::filesystem::path const& directory )
     -> utils::Result< StandardSpectra >
 {
@@ -190,6 +204,9 @@ auto load_standard_spectra( std::filesystem::path const& directory )
     LTB_CHECK( spectra.solar_direct_w_m2_nm, find_spectrum( solar, "direct_circumsolar" ) );
     LTB_CHECK( spectra.solar_global_tilt_w_m2_nm, find_spectrum( solar, "global_tilt" ) );
     spectra.colorchecker = std::move( colorchecker );
+    LTB_CHECK( spectra.gold, read_complex_ior( directory / "metal_gold_nk.csv" ) );
+    LTB_CHECK( spectra.silver, read_complex_ior( directory / "metal_silver_nk.csv" ) );
+    LTB_CHECK( spectra.aluminum, read_complex_ior( directory / "metal_aluminum_nk.csv" ) );
     return spectra;
 }
 

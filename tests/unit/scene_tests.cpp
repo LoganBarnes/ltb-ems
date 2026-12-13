@@ -38,7 +38,12 @@ auto two_mesh_scene( ) -> Scene
         .meshes    = { triangle( ), quad( ) },
         .materials = {
             { .name = "grey" },
-            { .name = "mirror", .albedo = { .wavelengths_nm = { 400.0F, 700.0F }, .values = { 0.2F, 0.8F } }, .reflectivity = 0.5F },
+            {
+                .name      = "mirror",
+                .surface   = Surface::Conductor,
+                .albedo    = { .wavelengths_nm = { 400.0F, 700.0F }, .values = { 0.2F, 0.8F } },
+                .roughness = 0.5F,
+            },
         },
         .instances = {
             { .mesh = 1U, .material = 0U },
@@ -173,6 +178,39 @@ TEST( SceneTest, RejectsAnInvalidSpectrum )
     EXPECT_NE( error_of( scene ).find( "sky radiance" ), std::string::npos ) << error_of( scene );
 }
 
+TEST( SceneTest, RejectsRoughnessOutsideZeroToOne )
+{
+    auto scene                     = two_mesh_scene( );
+    scene.materials[ 1 ].roughness = 1.5F;
+    EXPECT_NE( error_of( scene ).find( "roughness 1.5" ), std::string::npos ) << error_of( scene );
+}
+
+TEST( SceneTest, RejectsADielectricWithoutAPositiveIndex )
+{
+    auto scene                   = two_mesh_scene( );
+    scene.materials[ 1 ].surface = Surface::Dielectric;
+    scene.materials[ 1 ].ior_n   = constant_spectrum( 0.0F );
+    EXPECT_NE( error_of( scene ).find( "positive refractive index" ), std::string::npos )
+        << error_of( scene );
+}
+
+TEST( SceneTest, FlagsDielectricsWhoseIndexVariesAsDispersive )
+{
+    auto scene                   = two_mesh_scene( );
+    scene.materials[ 0 ].surface = Surface::Dielectric;
+    scene.materials[ 1 ].surface = Surface::Dielectric;
+    scene.materials[ 1 ].ior_n
+        = { .wavelengths_nm = { 400.0F, 700.0F }, .values = { 1.53F, 1.51F } };
+
+    auto const packed = pack( scene );
+    EXPECT_EQ( packed.materials[ 0 ].flags, 0U );
+    EXPECT_EQ( packed.materials[ 1 ].flags, dispersive_flag );
+
+    // Only dielectrics refract.
+    scene.materials[ 1 ].surface = Surface::Conductor;
+    EXPECT_EQ( pack( scene ).materials[ 1 ].flags, 0U );
+}
+
 TEST( SceneTest, RejectsASunWithNoDirection )
 {
     auto scene         = two_mesh_scene( );
@@ -196,7 +234,9 @@ TEST( SceneTest, PacksMaterialsWithTheirSpectra )
     auto const packed = pack( two_mesh_scene( ) );
 
     ASSERT_EQ( packed.materials.size( ), 2U );
-    EXPECT_EQ( packed.materials[ 1 ].reflectivity, 0.5F );
+    EXPECT_EQ( packed.materials[ 1 ].surface, static_cast< uint32 >( Surface::Conductor ) );
+    EXPECT_EQ( packed.materials[ 1 ].roughness, 0.5F );
+    EXPECT_EQ( packed.materials[ 1 ].flags, 0U );
 
     // Sampled every nanometer from 380 nm: 400 nm is the 21st value, 700 nm the 321st.
     auto const albedo = packed_spectrum( packed, packed.materials[ 1 ].albedo_spectrum );
